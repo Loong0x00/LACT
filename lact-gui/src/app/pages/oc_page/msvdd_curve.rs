@@ -72,7 +72,6 @@ struct AdjustmentInputDebouncers {
     xbar_domain: InputDebouncer,
     sys_domain: InputDebouncer,
     msvdd: InputDebouncer,
-    point_offset: InputDebouncer,
     propagation: InputDebouncer,
 }
 
@@ -101,7 +100,6 @@ pub struct MsvddCurveViewer {
     selected_range_end: Rc<Cell<Option<i64>>>,
     xbar_offset_adjustment: Option<gtk::Adjustment>,
     sys_offset_adjustment: Option<gtk::Adjustment>,
-    point_offset_adjustment: Option<gtk::Adjustment>,
     msvdd_offset_adjustment: Option<gtk::Adjustment>,
     propagation_ratio_adjustment: Option<gtk::Adjustment>,
     adjustment_input_debouncers: AdjustmentInputDebouncers,
@@ -134,7 +132,6 @@ impl Default for MsvddCurveViewer {
             selected_range_end: Rc::new(Cell::new(None)),
             xbar_offset_adjustment: None,
             sys_offset_adjustment: None,
-            point_offset_adjustment: None,
             msvdd_offset_adjustment: None,
             propagation_ratio_adjustment: None,
             adjustment_input_debouncers: AdjustmentInputDebouncers::default(),
@@ -153,7 +150,6 @@ pub enum MsvddCurveViewerMsg {
     SetVisible(NvidiaClockDomain, bool),
     EditDomain(NvidiaClockDomain),
     SetDomainOffsetMhz(NvidiaClockDomain, f64),
-    SetPointOffsetMhz(f64),
     SetCompositeMsvddMv(f64),
     SetPropagationRatio(f64),
     SetPropagationExperimental(bool),
@@ -596,43 +592,6 @@ impl relm4::Component for MsvddCurveViewer {
                                 add_css_class: "monospace",
                             },
 
-                            gtk::Box {
-                                set_orientation: gtk::Orientation::Horizontal,
-                                set_spacing: 8,
-
-                                gtk::Label {
-                                    set_width_chars: 22,
-                                    set_xalign: 0.0,
-                                    set_label: &fl!(I18N, "msvdd-vf-point-offset"),
-                                },
-                                gtk::SpinButton {
-                                    set_adjustment: model.point_offset_adjustment.as_ref().unwrap(),
-                                    set_digits: 3,
-                                    set_width_chars: 12,
-                                    #[watch]
-                                    set_sensitive: model.point_editing_enabled(),
-                                    connect_value_changed[model, sender] => move |button| {
-                                        if model.syncing_adjustments.get() {
-                                            return;
-                                        }
-                                        let sender = sender.clone();
-                                        let value = button.value();
-                                        model.adjustment_input_debouncers.point_offset.schedule(move || {
-                                            sender.input(MsvddCurveViewerMsg::SetPointOffsetMhz(
-                                                value,
-                                            ));
-                                        });
-                                    },
-                                },
-                                gtk::Label {
-                                    set_label: "MHz",
-                                },
-                                gtk::Label {
-                                    set_label: &fl!(I18N, "msvdd-vf-point-range-unavailable"),
-                                    set_wrap: true,
-                                    set_xalign: 0.0,
-                                },
-                            },
                         },
                     },
 
@@ -799,7 +758,6 @@ impl relm4::Component for MsvddCurveViewer {
                 | MsvddCurveViewerMsg::SetVisible(_, _)
                 | MsvddCurveViewerMsg::EditDomain(_)
                 | MsvddCurveViewerMsg::SetDomainOffsetMhz(_, _)
-                | MsvddCurveViewerMsg::SetPointOffsetMhz(_)
                 | MsvddCurveViewerMsg::SetCompositeMsvddMv(_)
                 | MsvddCurveViewerMsg::SetNvdExperimental(_)
                 | MsvddCurveViewerMsg::CursorUpdate { .. }
@@ -848,21 +806,6 @@ impl relm4::Component for MsvddCurveViewer {
                             .entry(domain)
                             .or_default()
                             .frequency_offset_khz = Some(value);
-                        self.mark_draft_changed();
-                    }
-                }
-            }
-            MsvddCurveViewerMsg::SetPointOffsetMhz(value) => {
-                if self.point_editing_enabled() {
-                    let Some(domain) = self.selected_domain_snapshot() else {
-                        return;
-                    };
-                    let point = self.selected_point.get();
-                    if self.set_draft_point_offset_clamped(
-                        &domain,
-                        point,
-                        i64::from(mhz_to_khz(value)),
-                    ) {
                         self.mark_draft_changed();
                     }
                 }
@@ -1016,14 +959,6 @@ impl MsvddCurveViewer {
             visible_range_end: Some(gtk::Adjustment::new(100.0, 0.0, 100.0, 1.0, 10.0, 0.0)),
             xbar_offset_adjustment: Some(gtk::Adjustment::new(0.0, -1.0, 1.0, 7.5, 15.0, 0.0)),
             sys_offset_adjustment: Some(gtk::Adjustment::new(0.0, -1.0, 1.0, 7.5, 15.0, 0.0)),
-            point_offset_adjustment: Some(gtk::Adjustment::new(
-                0.0,
-                f64::from(i32::MIN) / 1000.0,
-                f64::from(i32::MAX) / 1000.0,
-                7.5,
-                15.0,
-                0.0,
-            )),
             msvdd_offset_adjustment: Some(gtk::Adjustment::new(0.0, 0.0, 0.0, 1.0, 5.0, 0.0)),
             propagation_ratio_adjustment: Some(gtk::Adjustment::new(
                 0.0,
@@ -1240,13 +1175,11 @@ impl MsvddCurveViewer {
         let (
             Some(xbar_offset_adjustment),
             Some(sys_offset_adjustment),
-            Some(point_offset_adjustment),
             Some(msvdd_offset_adjustment),
             Some(propagation_ratio_adjustment),
         ) = (
             self.xbar_offset_adjustment.as_ref(),
             self.sys_offset_adjustment.as_ref(),
-            self.point_offset_adjustment.as_ref(),
             self.msvdd_offset_adjustment.as_ref(),
             self.propagation_ratio_adjustment.as_ref(),
         )
@@ -1255,18 +1188,6 @@ impl MsvddCurveViewer {
         };
         self.sync_domain_offset_adjustment(NvidiaClockDomain::Xbar, xbar_offset_adjustment);
         self.sync_domain_offset_adjustment(NvidiaClockDomain::Sys, sys_offset_adjustment);
-        let Some(domain) = self.selected_domain_snapshot() else {
-            return;
-        };
-
-        if let Some((min, max)) = self.point_offset_range(&domain, self.selected_point.get()) {
-            point_offset_adjustment.set_lower(min as f64 / 1000.0);
-            point_offset_adjustment.set_upper(max as f64 / 1000.0);
-        }
-        if let Some(value) = self.draft_point_offset(domain.domain, self.selected_point.get()) {
-            point_offset_adjustment.set_value(f64::from(value) / 1000.0);
-        }
-
         if let Some((min, max)) = self.msvdd_range() {
             msvdd_offset_adjustment.set_lower(f64::from(min) / 1000.0);
             msvdd_offset_adjustment.set_upper(f64::from(max) / 1000.0);
