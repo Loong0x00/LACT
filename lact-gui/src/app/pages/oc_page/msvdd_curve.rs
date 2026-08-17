@@ -33,6 +33,7 @@ use std::{
     fmt::Write as _,
     rc::Rc,
     sync::Arc,
+    time::Duration,
 };
 
 // Keep these aligned with the existing NVIDIA VfCurveEditor so both editors
@@ -45,6 +46,36 @@ const MIN_VISIBLE_FREQ_RANGE_PADDING_MHZ: i64 = 200;
 // curve catches up. This is a preview of observed solver behavior, not a
 // vendor-published invariant.
 const OBSERVED_MAX_ADJACENT_RISE_KHZ: i64 = 390_000;
+const ADJUSTMENT_INPUT_DEBOUNCE: Duration = Duration::from_millis(40);
+
+#[derive(Clone, Default)]
+struct InputDebouncer {
+    pending: Rc<RefCell<Option<gtk::glib::SourceId>>>,
+}
+
+impl InputDebouncer {
+    fn schedule(&self, callback: impl FnOnce() + 'static) {
+        if let Some(source) = self.pending.borrow_mut().take() {
+            source.remove();
+        }
+        let pending = self.pending.clone();
+        let source = gtk::glib::timeout_add_local_once(ADJUSTMENT_INPUT_DEBOUNCE, move || {
+            pending.borrow_mut().take();
+            callback();
+        });
+        *self.pending.borrow_mut() = Some(source);
+    }
+}
+
+#[derive(Clone, Default)]
+struct AdjustmentInputDebouncers {
+    xbar_domain: InputDebouncer,
+    sys_domain: InputDebouncer,
+    msvdd: InputDebouncer,
+    point_index: InputDebouncer,
+    point_offset: InputDebouncer,
+    propagation: InputDebouncer,
+}
 
 #[derive(Clone)]
 pub struct MsvddCurveViewer {
@@ -75,6 +106,8 @@ pub struct MsvddCurveViewer {
     point_offset_adjustment: Option<gtk::Adjustment>,
     msvdd_offset_adjustment: Option<gtk::Adjustment>,
     propagation_ratio_adjustment: Option<gtk::Adjustment>,
+    adjustment_input_debouncers: AdjustmentInputDebouncers,
+    syncing_adjustments: Rc<Cell<bool>>,
 }
 
 impl Default for MsvddCurveViewer {
@@ -107,6 +140,8 @@ impl Default for MsvddCurveViewer {
             point_offset_adjustment: None,
             msvdd_offset_adjustment: None,
             propagation_ratio_adjustment: None,
+            adjustment_input_debouncers: AdjustmentInputDebouncers::default(),
+            syncing_adjustments: Rc::new(Cell::new(false)),
         }
     }
 }
@@ -449,11 +484,18 @@ impl relm4::Component for MsvddCurveViewer {
                                     set_width_chars: 10,
                                     #[watch]
                                     set_sensitive: model.domain_offset_editable(NvidiaClockDomain::Xbar),
-                                    connect_value_changed[sender] => move |button| {
-                                        sender.input(MsvddCurveViewerMsg::SetDomainOffsetMhz(
-                                            NvidiaClockDomain::Xbar,
-                                            button.value(),
-                                        ));
+                                    connect_value_changed[model, sender] => move |button| {
+                                        if model.syncing_adjustments.get() {
+                                            return;
+                                        }
+                                        let sender = sender.clone();
+                                        let value = button.value();
+                                        model.adjustment_input_debouncers.xbar_domain.schedule(move || {
+                                            sender.input(MsvddCurveViewerMsg::SetDomainOffsetMhz(
+                                                NvidiaClockDomain::Xbar,
+                                                value,
+                                            ));
+                                        });
                                     },
                                 },
                                 gtk::Label {
@@ -484,11 +526,18 @@ impl relm4::Component for MsvddCurveViewer {
                                     set_width_chars: 10,
                                     #[watch]
                                     set_sensitive: model.domain_offset_editable(NvidiaClockDomain::Sys),
-                                    connect_value_changed[sender] => move |button| {
-                                        sender.input(MsvddCurveViewerMsg::SetDomainOffsetMhz(
-                                            NvidiaClockDomain::Sys,
-                                            button.value(),
-                                        ));
+                                    connect_value_changed[model, sender] => move |button| {
+                                        if model.syncing_adjustments.get() {
+                                            return;
+                                        }
+                                        let sender = sender.clone();
+                                        let value = button.value();
+                                        model.adjustment_input_debouncers.sys_domain.schedule(move || {
+                                            sender.input(MsvddCurveViewerMsg::SetDomainOffsetMhz(
+                                                NvidiaClockDomain::Sys,
+                                                value,
+                                            ));
+                                        });
                                     },
                                 },
                                 gtk::Label {
@@ -519,10 +568,17 @@ impl relm4::Component for MsvddCurveViewer {
                                     set_width_chars: 10,
                                     #[watch]
                                     set_sensitive: model.msvdd_editable(),
-                                    connect_value_changed[sender] => move |button| {
-                                        sender.input(MsvddCurveViewerMsg::SetCompositeMsvddMv(
-                                            button.value(),
-                                        ));
+                                    connect_value_changed[model, sender] => move |button| {
+                                        if model.syncing_adjustments.get() {
+                                            return;
+                                        }
+                                        let sender = sender.clone();
+                                        let value = button.value();
+                                        model.adjustment_input_debouncers.msvdd.schedule(move || {
+                                            sender.input(MsvddCurveViewerMsg::SetCompositeMsvddMv(
+                                                value,
+                                            ));
+                                        });
                                     },
                                 },
                                 gtk::Label {
@@ -568,10 +624,15 @@ impl relm4::Component for MsvddCurveViewer {
                                     set_width_chars: 5,
                                     #[watch]
                                     set_sensitive: model.domain_editable(),
-                                    connect_value_changed[sender] => move |button| {
-                                        sender.input(MsvddCurveViewerMsg::SelectPoint(
-                                            button.value() as u16,
-                                        ));
+                                    connect_value_changed[model, sender] => move |button| {
+                                        if model.syncing_adjustments.get() {
+                                            return;
+                                        }
+                                        let sender = sender.clone();
+                                        let value = button.value() as u16;
+                                        model.adjustment_input_debouncers.point_index.schedule(move || {
+                                            sender.input(MsvddCurveViewerMsg::SelectPoint(value));
+                                        });
                                     },
                                 },
                             },
@@ -591,10 +652,17 @@ impl relm4::Component for MsvddCurveViewer {
                                     set_width_chars: 12,
                                     #[watch]
                                     set_sensitive: model.point_editing_enabled(),
-                                    connect_value_changed[sender] => move |button| {
-                                        sender.input(MsvddCurveViewerMsg::SetPointOffsetMhz(
-                                            button.value(),
-                                        ));
+                                    connect_value_changed[model, sender] => move |button| {
+                                        if model.syncing_adjustments.get() {
+                                            return;
+                                        }
+                                        let sender = sender.clone();
+                                        let value = button.value();
+                                        model.adjustment_input_debouncers.point_offset.schedule(move || {
+                                            sender.input(MsvddCurveViewerMsg::SetPointOffsetMhz(
+                                                value,
+                                            ));
+                                        });
                                     },
                                 },
                                 gtk::Label {
@@ -660,10 +728,17 @@ impl relm4::Component for MsvddCurveViewer {
                                     set_width_chars: 15,
                                     #[watch]
                                     set_sensitive: model.propagation_editable(),
-                                    connect_value_changed[sender] => move |button| {
-                                        sender.input(MsvddCurveViewerMsg::SetPropagationRatio(
-                                            button.value(),
-                                        ));
+                                    connect_value_changed[model, sender] => move |button| {
+                                        if model.syncing_adjustments.get() {
+                                            return;
+                                        }
+                                        let sender = sender.clone();
+                                        let value = button.value();
+                                        model.adjustment_input_debouncers.propagation.schedule(move || {
+                                            sender.input(MsvddCurveViewerMsg::SetPropagationRatio(
+                                                value,
+                                            ));
+                                        });
                                     },
                                 },
                                 #[name = "propagation_raw_label"]
@@ -757,6 +832,32 @@ impl relm4::Component for MsvddCurveViewer {
         sender: ComponentSender<Self>,
         root: &Self::Root,
     ) {
+        let cursor_only = matches!(&msg, MsvddCurveViewerMsg::CursorUpdate { .. });
+        let redraw_main = matches!(
+            &msg,
+            MsvddCurveViewerMsg::Show
+                | MsvddCurveViewerMsg::Clocks { .. }
+                | MsvddCurveViewerMsg::SetVisible(_, _)
+                | MsvddCurveViewerMsg::EditDomain(_)
+                | MsvddCurveViewerMsg::SetDomainOffsetMhz(_, _)
+                | MsvddCurveViewerMsg::SelectPoint(_)
+                | MsvddCurveViewerMsg::SetPointOffsetMhz(_)
+                | MsvddCurveViewerMsg::SetCompositeMsvddMv(_)
+                | MsvddCurveViewerMsg::SetNvdExperimental(_)
+                | MsvddCurveViewerMsg::CursorUpdate { .. }
+                | MsvddCurveViewerMsg::DragStart
+                | MsvddCurveViewerMsg::DragEnd
+                | MsvddCurveViewerMsg::FlattenCurve
+                | MsvddCurveViewerMsg::FlattenSelection
+                | MsvddCurveViewerMsg::ResetDraft
+        );
+        let redraw_propagation = matches!(
+            &msg,
+            MsvddCurveViewerMsg::Show
+                | MsvddCurveViewerMsg::Clocks { .. }
+                | MsvddCurveViewerMsg::SetPropagationRatio(_)
+                | MsvddCurveViewerMsg::ResetDraft
+        );
         match msg {
             MsvddCurveViewerMsg::Show => root.present(),
             MsvddCurveViewerMsg::Clocks { table, configured } => {
@@ -919,6 +1020,12 @@ impl relm4::Component for MsvddCurveViewer {
             }
         }
 
+        if cursor_only {
+            self.update_view(widgets, sender);
+            widgets.drawing_area.queue_draw();
+            return;
+        }
+
         self.sync_adjustments();
         widgets.contract_label.set_label(&self.contract_text());
         widgets
@@ -938,11 +1045,12 @@ impl relm4::Component for MsvddCurveViewer {
             .propagation_raw_label
             .set_label(&self.propagation_raw_text());
         self.update_view(widgets, sender);
-    }
-
-    fn post_view() {
-        drawing_area.queue_draw();
-        propagation_drawing_area.queue_draw();
+        if redraw_main {
+            widgets.drawing_area.queue_draw();
+        }
+        if redraw_propagation {
+            widgets.propagation_drawing_area.queue_draw();
+        }
     }
 }
 
@@ -1184,6 +1292,14 @@ impl MsvddCurveViewer {
     }
 
     fn sync_adjustments(&self) {
+        if self.syncing_adjustments.replace(true) {
+            return;
+        }
+        self.sync_adjustments_inner();
+        self.syncing_adjustments.set(false);
+    }
+
+    fn sync_adjustments_inner(&self) {
         let (
             Some(xbar_offset_adjustment),
             Some(sys_offset_adjustment),
@@ -2310,14 +2426,37 @@ fn value_range(values: impl Iterator<Item = i32>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        MsvddCurveViewer, draft_from_runtime, optional_signed, propagation_candidate_khz,
-        ratio_to_u16_16, u16_16_to_ratio, value_range,
+        ADJUSTMENT_INPUT_DEBOUNCE, InputDebouncer, MsvddCurveViewer, draft_from_runtime,
+        optional_signed, propagation_candidate_khz, ratio_to_u16_16, u16_16_to_ratio, value_range,
     };
     use crate::app::graphs_window::plot::PlotColorScheme;
     use lact_schema::{
         NvidiaClockDomain, NvidiaDomainVfPoint, NvidiaGpcXbarPropagation, NvidiaMultiDomainVfInfo,
         NvidiaPrivateApiContract, NvidiaPrivateApiState, NvidiaVfDomain, NvidiaVoltageRailStatus,
     };
+    use std::{cell::RefCell, rc::Rc, time::Duration};
+
+    #[test]
+    fn adjustment_input_burst_keeps_only_the_last_value() {
+        let context = gtk::glib::MainContext::default();
+        let _guard = context.acquire().unwrap();
+        let values = Rc::new(RefCell::new(Vec::new()));
+        let debouncer = InputDebouncer::default();
+        for value in 0..1_000 {
+            let values = values.clone();
+            debouncer.schedule(move || values.borrow_mut().push(value));
+        }
+
+        let main_loop = gtk::glib::MainLoop::new(Some(&context), false);
+        let main_loop_clone = main_loop.clone();
+        gtk::glib::timeout_add_local_once(
+            ADJUSTMENT_INPUT_DEBOUNCE + Duration::from_millis(20),
+            move || main_loop_clone.quit(),
+        );
+        main_loop.run();
+
+        assert_eq!(&*values.borrow(), &[999]);
+    }
 
     fn test_contract() -> NvidiaPrivateApiContract {
         NvidiaPrivateApiContract {
