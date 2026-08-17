@@ -959,7 +959,7 @@ impl MsvddCurveViewer {
             visible_range_end: Some(gtk::Adjustment::new(100.0, 0.0, 100.0, 1.0, 10.0, 0.0)),
             xbar_offset_adjustment: Some(gtk::Adjustment::new(0.0, -1.0, 1.0, 7.5, 15.0, 0.0)),
             sys_offset_adjustment: Some(gtk::Adjustment::new(0.0, -1.0, 1.0, 7.5, 15.0, 0.0)),
-            msvdd_offset_adjustment: Some(gtk::Adjustment::new(0.0, 0.0, 0.0, 1.0, 5.0, 0.0)),
+            msvdd_offset_adjustment: Some(gtk::Adjustment::new(0.0, 0.0, 0.0, 5.0, 10.0, 0.0)),
             propagation_ratio_adjustment: Some(gtk::Adjustment::new(
                 0.0,
                 0.0,
@@ -2451,11 +2451,11 @@ mod tests {
                 NvidiaClockDomain::Xbar | NvidiaClockDomain::Sys | NvidiaClockDomain::Nvd
             )
         }) {
-            domain.voltage_offset_validated_min_uv = Some(-1_000);
-            domain.voltage_offset_validated_max_uv = Some(1_000);
+            domain.voltage_offset_validated_min_uv = Some(-50_000);
+            domain.voltage_offset_validated_max_uv = Some(50_000);
         }
         viewer.load_snapshot(Some(info), None);
-        assert_eq!(viewer.msvdd_range(), Some((-1_000, 1_000)));
+        assert_eq!(viewer.msvdd_range(), Some((-50_000, 50_000)));
         assert!(viewer.msvdd_editable());
     }
 

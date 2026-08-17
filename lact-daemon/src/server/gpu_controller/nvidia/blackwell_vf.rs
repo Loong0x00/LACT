@@ -113,8 +113,8 @@ const PROP_DOMAIN_XBAR: u8 = 1;
 
 // This is not a vendor-published safe range. Both endpoints must pass the
 // ignored live adoption/restore test on the complete contract pinned above.
-const VALIDATED_MSVDD_OFFSET_MIN_UV: i32 = -1_000;
-const VALIDATED_MSVDD_OFFSET_MAX_UV: i32 = 1_000;
+const VALIDATED_MSVDD_OFFSET_MIN_UV: i32 = -50_000;
+const VALIDATED_MSVDD_OFFSET_MAX_UV: i32 = 50_000;
 const VALIDATED_POINT_OFFSET_MIN_KHZ: i32 = -1_000_000;
 const VALIDATED_POINT_OFFSET_MAX_KHZ: i32 = 1_000_000;
 const VALIDATED_PROP_RATIO_MIN_U16_16: u32 = 0x0000_e560;
@@ -1688,12 +1688,15 @@ mod tests {
     fn composite_msvdd_plan_changes_only_three_rail_one_fields() {
         let (before, runtime) = domain_frequency_fixture();
         let mut config = BlackwellControlConfiguration::default();
-        config.set_composite_msvdd_offset(1_000);
+        config.set_composite_msvdd_offset(VALIDATED_MSVDD_OFFSET_MAX_UV);
 
         let desired = compile_domain_control(&before, &runtime, &config).unwrap();
         let changed_offsets = [0x90, 0x110, 0x150];
         for offset in changed_offsets {
-            assert_eq!(load_i32(&desired, offset).unwrap(), 1_000);
+            assert_eq!(
+                load_i32(&desired, offset).unwrap(),
+                VALIDATED_MSVDD_OFFSET_MAX_UV
+            );
         }
         for index in 0..before.len() {
             let is_voltage_field = changed_offsets
@@ -1722,7 +1725,7 @@ mod tests {
         );
 
         let mut mixed = BlackwellControlConfiguration::default();
-        mixed.set_composite_msvdd_offset(1_000);
+        mixed.set_composite_msvdd_offset(VALIDATED_MSVDD_OFFSET_MAX_UV);
         mixed
             .domains
             .get_mut(&NvidiaClockDomain::Nvd)
@@ -1736,7 +1739,7 @@ mod tests {
         );
 
         let mut outside = BlackwellControlConfiguration::default();
-        outside.set_composite_msvdd_offset(1_001);
+        outside.set_composite_msvdd_offset(VALIDATED_MSVDD_OFFSET_MAX_UV + 1);
         assert!(
             compile_domain_control(&before, &runtime, &outside)
                 .unwrap_err()
