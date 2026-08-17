@@ -2639,6 +2639,25 @@ mod tests {
             &original_vf_control,
         )?;
 
+        let sample_ms = std::env::var("LACT_BLACKWELL_COMBINED_SAMPLE_MS")
+            .ok()
+            .map(|value| value.parse::<u64>())
+            .transpose()
+            .context("invalid LACT_BLACKWELL_COMBINED_SAMPLE_MS")?
+            .unwrap_or_default();
+        let mut telemetry =
+            String::from("phase,elapsed_ms,gpc_khz,xbar_khz,sys_khz,nvd_khz,msvdd_target_uv\n");
+        if sample_ms != 0 {
+            sample_combined_live_phase(
+                &driver,
+                &nvapi,
+                nvapi_handle,
+                "A1",
+                sample_ms,
+                &mut telemetry,
+            )?;
+        }
+
         let mut config = BlackwellControlConfiguration {
             contract_binding: BlackwellContractBinding::from_runtime(&baseline.contract)
                 .context("could not bind verified runtime")?,
@@ -2646,6 +2665,17 @@ mod tests {
         };
         let mut frequency_requests = Vec::new();
         for domain in [NvidiaClockDomain::Xbar, NvidiaClockDomain::Sys] {
+            let delta_name = match domain {
+                NvidiaClockDomain::Xbar => "LACT_BLACKWELL_COMBINED_XBAR_DELTA_KHZ",
+                NvidiaClockDomain::Sys => "LACT_BLACKWELL_COMBINED_SYS_DELTA_KHZ",
+                NvidiaClockDomain::Gpc | NvidiaClockDomain::Nvd => unreachable!(),
+            };
+            let delta = std::env::var(delta_name)
+                .ok()
+                .map(|value| value.parse::<i32>())
+                .transpose()
+                .with_context(|| format!("invalid {delta_name}"))?
+                .unwrap_or(15_000);
             let snapshot = baseline
                 .domains
                 .iter()
@@ -2660,15 +2690,13 @@ mod tests {
             let max = snapshot
                 .clock_offset_max_khz
                 .with_context(|| format!("baseline {domain:?} maximum is absent"))?;
-            let requested = if current + 15_000 <= max {
-                current + 15_000
-            } else {
-                ensure!(
-                    current - 15_000 >= min,
-                    "no 15 MHz {domain:?} test direction"
-                );
-                current - 15_000
-            };
+            let requested = current
+                .checked_add(delta)
+                .with_context(|| format!("{domain:?} test request overflow"))?;
+            ensure!(
+                (min..=max).contains(&requested),
+                "requested {domain:?} test offset {requested} kHz is outside fresh range {min}..{max} kHz"
+            );
             config
                 .domains
                 .entry(domain)
@@ -2676,7 +2704,13 @@ mod tests {
                 .frequency_offset_khz = Some(requested);
             frequency_requests.push((domain, current, requested));
         }
-        config.set_composite_msvdd_offset(VALIDATED_MSVDD_OFFSET_MAX_UV);
+        let requested_msvdd_uv = std::env::var("LACT_BLACKWELL_COMBINED_MSVDD_OFFSET_UV")
+            .ok()
+            .map(|value| value.parse::<i32>())
+            .transpose()
+            .context("invalid LACT_BLACKWELL_COMBINED_MSVDD_OFFSET_UV")?
+            .unwrap_or(VALIDATED_MSVDD_OFFSET_MAX_UV);
+        config.set_composite_msvdd_offset(requested_msvdd_uv);
         let include_points =
             std::env::var("LACT_BLACKWELL_COMBINED_INCLUDE_POINTS").as_deref() == Ok("1");
         if include_points {
@@ -2745,7 +2779,7 @@ mod tests {
                         "{domain:?} frequency control did not adopt the combined request"
                     );
                     ensure!(
-                        after.voltage_offset_uv == Some(VALIDATED_MSVDD_OFFSET_MAX_UV),
+                        after.voltage_offset_uv == Some(requested_msvdd_uv),
                         "{domain:?} voltage control did not adopt the combined request"
                     );
                     let frequency_delta =
@@ -2786,12 +2820,22 @@ mod tests {
                     "GPC/NVVDD curve changed during combined transaction"
                 );
                 eprintln!(
-                    "combined: frequency requests {frequency_requests:?}, points={include_points}, MSVDD +1000 uV; target {}->{} uV; measured XBAR/SYS/NVD {:?}->{:?}",
+                    "combined: frequency requests {frequency_requests:?}, points={include_points}, MSVDD {requested_msvdd_uv:+} uV; target {}->{} uV; measured XBAR/SYS/NVD {:?}->{:?}",
                     msvdd_target(&baseline_rails)?,
                     msvdd_target(&applied_rails)?,
                     measured_msvdd_clocks(&baseline),
                     measured_msvdd_clocks(&applied),
                 );
+                if sample_ms != 0 {
+                    sample_combined_live_phase(
+                        &driver,
+                        &nvapi,
+                        nvapi_handle,
+                        "B",
+                        sample_ms,
+                        &mut telemetry,
+                    )?;
+                }
                 Ok((applied, applied_rails))
             })();
 
@@ -2812,6 +2856,17 @@ mod tests {
             });
         let (restored, restored_rails) =
             restoration.context("live combined transaction restore did not verify")?;
+        if sample_ms != 0 {
+            sample_combined_live_phase(
+                &driver,
+                &nvapi,
+                nvapi_handle,
+                "A2",
+                sample_ms,
+                &mut telemetry,
+            )?;
+            std::fs::write(receipt_dir.join("combined-telemetry.csv"), &telemetry)?;
+        }
         let final_control = get_domain_control(&driver)?;
         std::fs::write(
             receipt_dir.join("combined-restored-control.bin"),
@@ -2836,6 +2891,36 @@ mod tests {
                 baseline.domains, applied.domains, restored.domains,
             ),
         )?;
+        Ok(())
+    }
+
+    fn sample_combined_live_phase(
+        driver: &DriverHandle,
+        nvapi: &NvApi,
+        nvapi_handle: NvPhysicalGpuHandle,
+        phase: &str,
+        duration_ms: u64,
+        output: &mut String,
+    ) -> anyhow::Result<()> {
+        let start = std::time::Instant::now();
+        loop {
+            let elapsed_ms = start.elapsed().as_millis();
+            let rails =
+                unsafe { nvapi.blackwell_voltage_rails_get_status_610_57_04(nvapi_handle)? };
+            writeln!(
+                output,
+                "{phase},{elapsed_ms},{},{},{},{},{}",
+                measure_clock(driver, NvidiaClockDomain::Gpc)?,
+                measure_clock(driver, NvidiaClockDomain::Xbar)?,
+                measure_clock(driver, NvidiaClockDomain::Sys)?,
+                measure_clock(driver, NvidiaClockDomain::Nvd)?,
+                msvdd_target(&rails)?,
+            )?;
+            if elapsed_ms >= u128::from(duration_ms) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
         Ok(())
     }
 

@@ -415,6 +415,7 @@ profile loaded
 - Phase 6：已实现 relation CONTROL 的完整 preimage、活动 relation 单字段编译、SET/readback 和逆序跨对象恢复，并在 L2 负载下测试 `0xe620`、`0xe560`、`0xe760` 与 `0xf333≈0.95`。所有 control 均精确采用并恢复，domain/VF 对象不变，四轮负载均覆盖 170/170 SM、0 错误、无内核告警；但小端点的 XBAR 均值变化约 `-1.8/-1.6 MHz`，0.95 也仅约 `+0.86 MHz`，不足以排除负载抖动或证明当前工况的物理传播约束获胜。因此 `physical_adoption_validated=false` 仍如实保留，默认 GUI 不可编辑；用户必须在精确 driver/VBIOS/ROM/lib/GSP/topology 契约下显式启用 `allow_unverified_propagation_control`，且只能在已测试的 `0xe560..0xf333` 包络内写入。该 opt-in 只承认 relation CONTROL adoption/readback/restore，不宣称传播约束在当前工况获胜，也不会改写 XBAR V/F 曲线。任何契约变化都会使配置失配并阻止自动应用。
 - Point CONTROL 范围复核：Phase 5 的 `-15..+15 MHz` 是当时已探测端点，不是能力上限。2026-08-17 对 XBAR/SYS 原生点 96 逐一事务测试 `±30/60/120/240/480/1000 MHz`，两域所有请求都在目标 CONTROL 字段精确回读，非目标 CONTROL 不变，24 次逐笔恢复与最终 V/F/domain preimage 全部逐字节一致，窗口内无 Xid/GSP/AER。当前精确契约据此采用至少 `-1000..+1000 MHz` 的 CONTROL 包络，但这不是稳定范围。STATUS 同时证明频点不是独立线性点：抬高目标会向右压平；当目标相对前点过陡时会向左传播，使已观察到的相邻上升不超过 `390 MHz`。降低目标的 CONTROL 虽精确采用，effective 值仍会受前点单调下界限制。GUI 因此分别显示可拖动的 raw CONTROL 虚线和基于该观察的 constraint preview 实线；后端和 GUI 还按 fresh source/total/domain 状态逐点收紧负向下界，拒绝生成负的 raw frequency。最终权威仍是 Apply 后的新鲜回读。
 - Phase 7：NVD point/frequency setter 尚未放行；消费者与 correctness 指标仍未知。
+- MSVDD/XBAR A-B-A 物理复核：使用持续 25 秒的 L2 校验负载，在负载内部各采样 3 秒 A1/B/A2。复合 `+20 mV` 单独使用时，相对 A1/A2 均值，GPC `+0.04%`，XBAR/SYS/NVD 分别 `-1.78/-1.94/-2.31%`；复合 `-20 mV` 时 GPC `-0.01%`，XBAR/SYS/NVD 分别 `+0.13/+0.24/+0.49%`，显示负向收益受量化/仲裁截断，并非正向结果的线性镜像。在旧数据候选 `XBAR +450 MHz / MSVDD +20 mV` 下，当前复合路径把物理 XBAR 从 A 均值 `2412.434 MHz` 提到 `2820.043 MHz`（`+407.608 MHz/+16.90%`），GPC 仅 `-0.05%`，但 SYS/NVD 分别下降 `1.93/2.01%`；旧单 XBAR-domain 电压槽的游戏 A-B-A 中 SYS 基本不变，因此该差异是复合三域 slider 必须向用户暴露的语义，而不能伪装成只给 XBAR 加稳定余量。三次 25 秒负载均覆盖 170/170 SM、0 错误，domain/VF final preimage 与 original 逐字节一致，窗口内无 Xid/GSP/AER。该结果是短时物理采用与正确性证据，不是长期稳定资格。
 
 默认忽略的 `live_multi_domain_read_smoke` 会在目标机执行 INFO/STATUS/CONTROL 只读路径并打印每域的动态首末点；`live_blackwell_voltage_rail_status` 独立验证 pinned wrapper 的两个 rail record；二者都不包含 SET。所有 live SET test 都需要各自的显式环境变量和既有回执目录双门控，普通测试命令不会触发 private SET。Phase 4 真机回执位于 `/home/user/rt_5090_project/lact_phase4_h01_h02_loaded_20260817.zZDIwe/RESULTS.md`；Phase 5 H-04 回执位于 `/home/user/rt_5090_project/lact_phase5_h04_20260817.jFv6mI/RESULTS.md`，domain/MSVDD 组合回执位于 `/home/user/rt_5090_project/lact_phase5_combined_loaded_20260817.I5w72y/RESULTS.md`，逐点端点回执位于 `/home/user/rt_5090_project/lact_phase5_vf_points_20260817.Rf69sW/RESULTS.md`，完整 point/domain/MSVDD 组合回执位于 `/home/user/rt_5090_project/lact_phase5_full_combined_loaded_20260817.nQVdDk/RESULTS.md`。
 
@@ -424,6 +425,8 @@ XBAR/SYS point CONTROL 范围复核与约束传播回执位于 `/home/user/rt_50
 改完正式编译器后不带测试范围覆盖的 `±1000 MHz` 四笔最终采用/恢复复验位于 `/home/user/rt_5090_project/lact_phase7_vf_point_final_20260817.4hMZDs/RESULTS.md`。
 
 复合 MSVDD `-50/+50 mV` 采用/恢复回执位于 `/home/user/rt_5090_project/lact_phase8_msvdd50_20260817.D1wI6X/RESULTS.md`。
+
+持续 L2 下的复合 `+20/-20 mV` 以及 `XBAR +450 MHz / 复合 MSVDD +20 mV` A-B-A 回执分别位于 `/home/user/rt_5090_project/lact_phase9c_msvdd20_only_aba_20260817.qEDzsU/RESULTS.md`、`/home/user/rt_5090_project/lact_phase9d_msvdd_minus20_only_aba_20260817.TMlqY0/RESULTS.md` 和 `/home/user/rt_5090_project/lact_phase9b_msvdd20_xbar450_aba_20260817.b5OoCx/RESULTS.md`。
 
 ## 12. 当前禁止的捷径
 
