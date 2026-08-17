@@ -156,6 +156,7 @@ Readback age:              84 ms
 
 滑块实现规则：
 
+- XBAR 与 SYS 必须各自拥有常驻的独立滑块和精确数字输入，切换曲线可见性或当前编辑域不得复用、覆盖另一域的草稿值。
 - 滑块变化不得修改 `point_offset[127]`。
 - 拖动曲线不得修改 `domain_offset`。
 - 同时存在时，右侧面板必须显示两项及其组合值。
@@ -180,6 +181,8 @@ Readback age:              84 ms
 | propagated target | 是 | 若接口可读，显示计算或固件目标及来源 |
 | effective XBAR | 是 | 来自独立状态/测频 |
 | mode | 是 | `Auto/Default` 或 `Manual`，不能只靠数值猜测 |
+
+ratio 是离散 U16.16 control，不应只用连续滑块，也不应只给难以探索的十六进制输入。GUI 同时提供滑块与共享 adjustment 的十进制数字输入：滑块用于快速探索，数字框的最小步长为 `1/65536`，旁边始终显示精确 raw 十六进制值。另用独立传递图显示 `x = GPC MHz`、`y = GPC × ratio` 的运行时/草稿候选线及当前 GPC/XBAR 物理测频点；该图不是 MSVDD V/F 图，也不宣称候选线就是实际 XBAR 时钟。
 
 测试矩阵支持以下静态候选显示：
 
@@ -238,6 +241,7 @@ blackwell_control:
     gpc_to_xbar:
       mode: default
       ratio_u16_16: null
+      allow_unverified_propagation_control: false
 ```
 
 以下内容不得作为用户配置的权威值保存：
@@ -398,17 +402,17 @@ profile loaded
 | Phase 3 | 本地草稿编辑、composed request 预览 | slider/curve/ratio 无交叉污染 |
 | Phase 4 | XBAR/SYS 单变量 setter 与完整恢复 | adoption tests H-01/H-02/H-10 通过 |
 | Phase 5 | MSVDD voltage 与组合控制 | H-04/H-08/H-09 通过 |
-| Phase 6 | propagation ratio 高级控制 | H-07 证明实际 adoption 后放行 |
+| Phase 6 | propagation ratio 高级控制 | 默认只读；完整 CONTROL adoption/restore 后仅可显式 opt-in，物理 adoption 仍单独标注 |
 | Phase 7 | NVD setter | 确认消费者和 correctness 指标后放行 |
 
 ### 当前分支实现状态
 
 - Phase 1：已实现 INFO-driven 四域只读采集、source/effective/control/total-offset 分层、快照时间，以及 driver/VBIOS ROM/lib/GSP 指纹状态机。CLK_DOMAINS INFO 的每域用户频率范围和 Factory/VBIOS offset 均来自新鲜 GET，GPC/XBAR/SYS/NVD 当前物理频率由 `CLK_MEASURE_FREQ` 独立读取；NVVDD/MSVDD aggregate request/target、公开 sensed 字段及 target limits 由完整 library-hash 约束的 `VOLT_RAILS STATUS` wrapper 新鲜读取。target limits 是 rail target 的可靠性/最大/VMIN 限制，不是 per-domain rail-offset 范围；当前 ABI 仍未导出厂商 per-domain rail-offset 范围。活动 propagation topology、GPC→XBAR first-hop relation 和 U16.16 runtime ratio 同样来自新鲜 INFO/STATUS/CONTROL，并以不含 ratio 控制值的 topology fingerprint 加入配置契约。驱动 ABI 变化时不调用私有 RM 方法；仅 VBIOS 变化时允许重新发现只读 topology，但保持 `quarantined`。
 - Phase 2：已实现独立 MSVDD 窗口，XBAR/SYS/NVD effective 实线与 source-base 淡虚线可独立隐藏，旁边显示 domain、point、rail 和 runtime-total offset；不把 total 冒充纯 VBIOS offset。
-- Phase 3：已实现相对配置 schema、三域 composite MSVDD 值、精确契约匹配、XBAR/SYS/NVD 本地域 offset 和逐点草稿、当前编辑域的 composed-request 虚线，以及独立的 GPC→XBAR U16.16 ratio 草稿。ratio 不烘焙进 XBAR 曲线；NVD 草稿需显式启用；MSVDD 滑块只接受绑定当前完整契约的独立实测包络，不用 aggregate target limits 猜范围。新鲜 effective readback 不覆盖未提交草稿；驱动、VBIOS 或 topology fingerprint 改变则立即丢弃活动草稿采用资格。草稿可随配置序列化。
+- Phase 3：已实现相对配置 schema、三域 composite MSVDD 值、精确契约匹配、XBAR/SYS/NVD 本地域 offset 和逐点草稿、当前编辑域的 composed-request 虚线，以及独立的 GPC→XBAR U16.16 ratio 草稿。XBAR/SYS 的全域 offset 使用两个相互独立的常驻滑块与数字输入；ratio 使用共享 adjustment 的滑块、精确数字输入和 raw hex 显示，并以单独的 GPC→XBAR 传递图对比运行时/草稿候选和当前物理测频点。ratio 不烘焙进 XBAR 曲线；NVD 草稿需显式启用；MSVDD 滑块只接受绑定当前完整契约的独立实测包络，不用 aggregate target limits 猜范围。新鲜 effective readback 不覆盖未提交草稿；驱动、VBIOS 或 topology fingerprint 改变则立即丢弃活动草稿采用资格。草稿可随配置序列化。
 - Phase 4：已实现仅限 XBAR/SYS 域频率偏移的守护进程写入事务：每次由 fresh INFO 校验范围，完整保存 `0x83c` preimage，只改目标域 offset 字节，SET 后要求完整 control block 精确回读，失败时立即恢复完整 preimage。配置回滚会先恢复原块再应用旧请求。驱动、VBIOS、库、GSP 或 topology fingerprint 任一不匹配时跳过该实验控制而不阻塞无关 LACT 配置。2026-08-17 使用本分支二进制在 L2/PTX 校验负载下完成多轮 `+15 MHz` 单变量事务：XBAR/SYS 的 127/127 STATUS 点均精确增加 `15 MHz`，独立物理测频在首轮分别增加 `13.610 MHz` 和 `13.720 MHz`；负载覆盖 170/170 SM、0 错误。加入 rail 遥测后的复测还确认两域 baseline/applied/restored 的 aggregate MSVDD target 均为 `995 mV`，即该小幅频率请求没有改变当时的 rail winner。每次恢复以及最终 `0x83c` 控制块均与 preimage 逐字节相同，恢复后四域 offset 均为 `0 kHz`，测试窗口无 Xid/GSP/AER。测试不再要求动态 V/F STATUS 在负载期间逐字段回到毫秒前值；恢复硬门槛是完整控制 preimage、域控制和频点控制精确一致。
-- Phase 5：已实现跨 `CLK_DOMAINS` 与 `CLK_VF_POINTS` 的事务编译器：XBAR/SYS domain offset、XBAR/SYS 稀疏 point offset 与 XBAR/SYS/NVD rail-1 offset 分别在完整 `0x83c` domain preimage 和两个完整 127-point V/F preimage 上组合；两个 RM 对象不是伪装成一个原生 SET，而是顺序提交、逐对象完整回读，任一失败即逆序恢复两份 preimage。H-04 确认复合 MSVDD `-1/+1 mV` 两端均被三域 127/127 STATUS 点采用并精确恢复。H-05/H-06 确认 XBAR/SYS 点 0 的 `-15/+15 MHz` 两端只改变目标点，邻点、其他 bank 和 domain control 不变，两份最终 preimage SHA 均等于 original。最终在 8 秒 L2 负载下完成 H-08/H-09 组合：XBAR/SYS domain 各 `+15 MHz`、XBAR 点 0 `+15 MHz`、SYS 点 0 `-15 MHz`、三域 MSVDD `+1 mV` 同时采用；目标点分别得到 domain+point 的 `+30/0 MHz` 合成结果，其余 XBAR/SYS 点为 `+15 MHz`，三域全部点横移 `+1 mV`，GPC 不变。负载 1243 轮覆盖 170/170 SM、0 错误，aggregate target 保持 `995 mV`，domain/VF 两份 final preimage 都逐字节等于 original，内核告警为 0。厂商 point/MSVDD 范围仍为 Unknown；`-15..+15 MHz` 与 `-1..+1 mV` 只是当前完整契约通过采用/恢复的实验包络，不能外推成安全范围。propagation ratio 与 NVD point/frequency 仍不进入 private SET。
-- Phase 6：已实现 relation CONTROL 的完整 preimage、活动 relation 单字段编译、SET/readback 和逆序跨对象恢复，并在 L2 负载下测试 `0xe620`、`0xe560`、`0xe760` 与 `0xf333≈0.95`。所有 control 均精确采用并恢复，domain/VF 对象不变，四轮负载均覆盖 170/170 SM、0 错误、无内核告警；但小端点的 XBAR 均值变化约 `-1.8/-1.6 MHz`，0.95 也仅约 `+0.86 MHz`，不足以排除负载抖动或证明当前工况的物理传播约束获胜。因此 `physical_adoption_validated=false`，正常 GUI 和手写配置都不能改变 ratio；仅显式 live-test 门可重跑。此结果满足 control-object 证据，不满足 H-07 的物理放行标准。
+- Phase 5：已实现跨 `CLK_DOMAINS` 与 `CLK_VF_POINTS` 的事务编译器：XBAR/SYS domain offset、XBAR/SYS 稀疏 point offset 与 XBAR/SYS/NVD rail-1 offset 分别在完整 `0x83c` domain preimage 和两个完整 127-point V/F preimage 上组合；两个 RM 对象不是伪装成一个原生 SET，而是顺序提交、逐对象完整回读，任一失败即逆序恢复两份 preimage。H-04 确认复合 MSVDD `-1/+1 mV` 两端均被三域 127/127 STATUS 点采用并精确恢复。H-05/H-06 确认 XBAR/SYS 点 0 的 `-15/+15 MHz` 两端只改变目标点，邻点、其他 bank 和 domain control 不变，两份最终 preimage SHA 均等于 original。最终在 8 秒 L2 负载下完成 H-08/H-09 组合：XBAR/SYS domain 各 `+15 MHz`、XBAR 点 0 `+15 MHz`、SYS 点 0 `-15 MHz`、三域 MSVDD `+1 mV` 同时采用；目标点分别得到 domain+point 的 `+30/0 MHz` 合成结果，其余 XBAR/SYS 点为 `+15 MHz`，三域全部点横移 `+1 mV`，GPC 不变。负载 1243 轮覆盖 170/170 SM、0 错误，aggregate target 保持 `995 mV`，domain/VF 两份 final preimage 都逐字节等于 original，内核告警为 0。厂商 point/MSVDD 范围仍为 Unknown；`-15..+15 MHz` 与 `-1..+1 mV` 只是当前完整契约通过采用/恢复的实验包络，不能外推成安全范围。NVD point/frequency 仍不进入 private SET。
+- Phase 6：已实现 relation CONTROL 的完整 preimage、活动 relation 单字段编译、SET/readback 和逆序跨对象恢复，并在 L2 负载下测试 `0xe620`、`0xe560`、`0xe760` 与 `0xf333≈0.95`。所有 control 均精确采用并恢复，domain/VF 对象不变，四轮负载均覆盖 170/170 SM、0 错误、无内核告警；但小端点的 XBAR 均值变化约 `-1.8/-1.6 MHz`，0.95 也仅约 `+0.86 MHz`，不足以排除负载抖动或证明当前工况的物理传播约束获胜。因此 `physical_adoption_validated=false` 仍如实保留，默认 GUI 不可编辑；用户必须在精确 driver/VBIOS/ROM/lib/GSP/topology 契约下显式启用 `allow_unverified_propagation_control`，且只能在已测试的 `0xe560..0xf333` 包络内写入。该 opt-in 只承认 relation CONTROL adoption/readback/restore，不宣称传播约束在当前工况获胜，也不会改写 XBAR V/F 曲线。任何契约变化都会使配置失配并阻止自动应用。
 - Point CONTROL 范围复核：Phase 5 的 `-15..+15 MHz` 是当时已探测端点，不是能力上限。2026-08-17 对 XBAR/SYS 原生点 96 逐一事务测试 `±30/60/120/240/480/1000 MHz`，两域所有请求都在目标 CONTROL 字段精确回读，非目标 CONTROL 不变，24 次逐笔恢复与最终 V/F/domain preimage 全部逐字节一致，窗口内无 Xid/GSP/AER。当前精确契约据此采用至少 `-1000..+1000 MHz` 的 CONTROL 包络，但这不是稳定范围。STATUS 同时证明频点不是独立线性点：抬高目标会向右压平；当目标相对前点过陡时会向左传播，使已观察到的相邻上升不超过 `390 MHz`。降低目标的 CONTROL 虽精确采用，effective 值仍会受前点单调下界限制。GUI 因此分别显示可拖动的 raw CONTROL 虚线和基于该观察的 constraint preview 实线；后端和 GUI 还按 fresh source/total/domain 状态逐点收紧负向下界，拒绝生成负的 raw frequency。最终权威仍是 Apply 后的新鲜回读。
 - Phase 7：NVD point/frequency setter 尚未放行；消费者与 correctness 指标仍未知。
 

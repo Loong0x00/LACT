@@ -103,6 +103,11 @@ pub struct BlackwellControlConfiguration {
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub domains: IndexMap<NvidiaClockDomain, BlackwellDomainConfiguration>,
     pub gpc_to_xbar_ratio_u16_16: Option<u32>,
+    /// Explicit opt-in for a propagation setter whose CONTROL adoption and
+    /// restoration are verified, but whose physical winning conditions are
+    /// workload-dependent and not yet generally classified.
+    #[serde(default)]
+    pub allow_unverified_propagation_control: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -428,6 +433,7 @@ mod tests {
         };
         let mut blackwell = BlackwellControlConfiguration {
             contract_binding: binding,
+            allow_unverified_propagation_control: true,
             ..Default::default()
         };
         let xbar = blackwell
@@ -446,5 +452,6 @@ mod tests {
 
         assert_eq!(restored, gpu);
         assert!(!serialized.contains("msvdd_offset_uv"));
+        assert!(serialized.contains("allow_unverified_propagation_control"));
     }
 }

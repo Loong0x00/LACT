@@ -666,8 +666,9 @@ fn compile_propagation_control(
     if requested != propagation.ratio_u16_16 {
         ensure!(
             propagation.physical_adoption_validated
+                || config.allow_unverified_propagation_control
                 || std::env::var("LACT_ALLOW_BLACKWELL_PROP_RATIO_SET_TEST").as_deref() == Ok("1"),
-            "GPC-to-XBAR ratio control has exact SET/readback evidence but no discriminating physical-adoption result"
+            "GPC-to-XBAR ratio control requires explicit experimental opt-in because it has exact SET/readback evidence but no generally discriminating physical-adoption result"
         );
         ensure!(
             (VALIDATED_PROP_RATIO_MIN_U16_16..=VALIDATED_PROP_RATIO_MAX_U16_16)
@@ -1515,7 +1516,7 @@ mod tests {
                 ratio_u16_16: 0x0000_e660,
                 validated_min_ratio_u16_16: Some(VALIDATED_PROP_RATIO_MIN_U16_16),
                 validated_max_ratio_u16_16: Some(VALIDATED_PROP_RATIO_MAX_U16_16),
-                physical_adoption_validated: true,
+                physical_adoption_validated: false,
                 ..Default::default()
             }),
             ..Default::default()
@@ -1524,6 +1525,13 @@ mod tests {
             gpc_to_xbar_ratio_u16_16: Some(VALIDATED_PROP_RATIO_MIN_U16_16),
             ..Default::default()
         };
+        assert!(
+            compile_propagation_control(&before, &runtime, &config)
+                .unwrap_err()
+                .to_string()
+                .contains("explicit experimental opt-in")
+        );
+        config.allow_unverified_propagation_control = true;
         let desired = compile_propagation_control(&before, &runtime, &config).unwrap();
         assert_eq!(
             load_u32(&desired, ratio_offset).unwrap(),

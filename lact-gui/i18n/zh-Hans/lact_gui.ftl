@@ -244,6 +244,8 @@ msvdd-vf-edit-domain = 当前编辑域：
 msvdd-vf-enable-nvd-draft = 启用实验性 NVD 草稿
 msvdd-vf-reset-draft = 将草稿重置为新鲜运行时值
 msvdd-vf-domain-offset = 域频率偏移
+msvdd-vf-xbar-domain-offset = XBAR 频率偏移
+msvdd-vf-sys-domain-offset = SYS 频率偏移
 msvdd-vf-msvdd-composite = 复合 MSVDD 偏移
 msvdd-vf-msvdd-range-unavailable = 已读回复合 MSVDD 当前值，但当前驱动/VBIOS/拓扑精确契约没有通过采用测试的实验包络。滑块保持禁用；绝对 rail target 上下限不会冒充偏移范围。
 msvdd-vf-selected-point = 当前原生频点
@@ -255,7 +257,13 @@ msvdd-vf-legend-raw-control = 原始 CONTROL
 msvdd-vf-legend-constraint-preview = 约束预览
 msvdd-vf-propagation = GPC → XBAR 传播（独立的竞争约束）
 msvdd-vf-propagation-ratio = 本地 U16.16 比例草稿
-msvdd-vf-propagation-local-note = 只读：SET/回读/恢复已通过，但测试的 L2 工况没有产生可判别的物理 XBAR 响应；比例不会烘焙进曲线。
+msvdd-vf-propagation-enable-experimental = 启用绑定精确契约的实验性传播写入
+msvdd-vf-propagation-local-note = CONTROL SET/回读/恢复已经通过，但传播约束是否获胜取决于工况，尚无通用分类。显式启用后只写活动 relation 记录，绝不会重写 XBAR V/F 曲线。
+msvdd-vf-propagation-gpc-axis = GPC 频率（MHz）
+msvdd-vf-propagation-xbar-axis = XBAR 候选频率（MHz）
+msvdd-vf-propagation-runtime-line = 运行时比例
+msvdd-vf-propagation-draft-line = 草稿比例
+msvdd-vf-propagation-physical-point = 物理回读
 msvdd-vf-contract-verified = 已验证
 msvdd-vf-contract-quarantined = 只读隔离
 msvdd-vf-contract-unsupported = 不支持
@@ -276,6 +284,7 @@ msvdd-vf-offset-row = { $domain }：出厂 { $factory } kHz · 域运行时/草�
 msvdd-vf-propagation-auto = 自动
 msvdd-vf-propagation-override = 覆盖拓扑 { $id }
 msvdd-vf-propagation-summary = GPC → XBAR：拓扑 { $topology }（索引 { $index }，{ $mode }）· 关系 { $relation } 类型 { $relation_type } · 运行时 { $runtime_raw } = { $runtime_ratio } · 本地 { $local }
+    当前 GPC/XBAR 物理测频：{ $gpc } / { $xbar } · 以当前 GPC 计算的运行时/草稿传播候选：{ $runtime_candidate } / { $draft_candidate }
 nvidia-vf-curve-warning =
     电压/频率曲线编辑器依赖于未公开的驱动程序功能。
     对其行为、安全性或可用性不作任何保证。

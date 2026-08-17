@@ -69,7 +69,8 @@ pub struct MsvddCurveViewer {
     cached_y_spec: Rc<Cell<Option<(i64, i64)>>>,
     selected_range_start: Rc<Cell<Option<i64>>>,
     selected_range_end: Rc<Cell<Option<i64>>>,
-    domain_offset_adjustment: Option<gtk::Adjustment>,
+    xbar_offset_adjustment: Option<gtk::Adjustment>,
+    sys_offset_adjustment: Option<gtk::Adjustment>,
     point_index_adjustment: Option<gtk::Adjustment>,
     point_offset_adjustment: Option<gtk::Adjustment>,
     msvdd_offset_adjustment: Option<gtk::Adjustment>,
@@ -100,7 +101,8 @@ impl Default for MsvddCurveViewer {
             cached_y_spec: Rc::new(Cell::new(None)),
             selected_range_start: Rc::new(Cell::new(None)),
             selected_range_end: Rc::new(Cell::new(None)),
-            domain_offset_adjustment: None,
+            xbar_offset_adjustment: None,
+            sys_offset_adjustment: None,
             point_index_adjustment: None,
             point_offset_adjustment: None,
             msvdd_offset_adjustment: None,
@@ -118,11 +120,12 @@ pub enum MsvddCurveViewerMsg {
     },
     SetVisible(NvidiaClockDomain, bool),
     EditDomain(NvidiaClockDomain),
-    SetDomainOffsetMhz(f64),
+    SetDomainOffsetMhz(NvidiaClockDomain, f64),
     SelectPoint(u16),
     SetPointOffsetMhz(f64),
     SetCompositeMsvddMv(f64),
     SetPropagationRatio(f64),
+    SetPropagationExperimental(bool),
     SetNvdExperimental(bool),
     CursorUpdate {
         x: f64,
@@ -430,24 +433,60 @@ impl relm4::Component for MsvddCurveViewer {
                                 gtk::Label {
                                     set_width_chars: 22,
                                     set_xalign: 0.0,
-                                    set_label: &fl!(I18N, "msvdd-vf-domain-offset"),
+                                    set_label: &fl!(I18N, "msvdd-vf-xbar-domain-offset"),
                                 },
                                 gtk::Scale {
-                                    set_adjustment: model.domain_offset_adjustment.as_ref().unwrap(),
+                                    set_adjustment: model.xbar_offset_adjustment.as_ref().unwrap(),
                                     set_orientation: gtk::Orientation::Horizontal,
                                     set_hexpand: true,
                                     set_draw_value: false,
                                     #[watch]
-                                    set_sensitive: model.domain_editable(),
+                                    set_sensitive: model.domain_offset_editable(NvidiaClockDomain::Xbar),
                                 },
                                 gtk::SpinButton {
-                                    set_adjustment: model.domain_offset_adjustment.as_ref().unwrap(),
+                                    set_adjustment: model.xbar_offset_adjustment.as_ref().unwrap(),
                                     set_digits: 3,
                                     set_width_chars: 10,
                                     #[watch]
-                                    set_sensitive: model.domain_editable(),
+                                    set_sensitive: model.domain_offset_editable(NvidiaClockDomain::Xbar),
                                     connect_value_changed[sender] => move |button| {
                                         sender.input(MsvddCurveViewerMsg::SetDomainOffsetMhz(
+                                            NvidiaClockDomain::Xbar,
+                                            button.value(),
+                                        ));
+                                    },
+                                },
+                                gtk::Label {
+                                    set_label: "MHz",
+                                },
+                            },
+
+                            gtk::Box {
+                                set_orientation: gtk::Orientation::Horizontal,
+                                set_spacing: 8,
+
+                                gtk::Label {
+                                    set_width_chars: 22,
+                                    set_xalign: 0.0,
+                                    set_label: &fl!(I18N, "msvdd-vf-sys-domain-offset"),
+                                },
+                                gtk::Scale {
+                                    set_adjustment: model.sys_offset_adjustment.as_ref().unwrap(),
+                                    set_orientation: gtk::Orientation::Horizontal,
+                                    set_hexpand: true,
+                                    set_draw_value: false,
+                                    #[watch]
+                                    set_sensitive: model.domain_offset_editable(NvidiaClockDomain::Sys),
+                                },
+                                gtk::SpinButton {
+                                    set_adjustment: model.sys_offset_adjustment.as_ref().unwrap(),
+                                    set_digits: 3,
+                                    set_width_chars: 10,
+                                    #[watch]
+                                    set_sensitive: model.domain_offset_editable(NvidiaClockDomain::Sys),
+                                    connect_value_changed[sender] => move |button| {
+                                        sender.input(MsvddCurveViewerMsg::SetDomainOffsetMhz(
+                                            NvidiaClockDomain::Sys,
                                             button.value(),
                                         ));
                                     },
@@ -585,6 +624,19 @@ impl relm4::Component for MsvddCurveViewer {
                                 add_css_class: "monospace",
                             },
 
+                            gtk::CheckButton {
+                                set_label: Some(&fl!(I18N, "msvdd-vf-propagation-enable-experimental")),
+                                #[watch]
+                                set_active: model.propagation_experimental(),
+                                #[watch]
+                                set_sensitive: model.contract_verified(),
+                                connect_toggled[sender] => move |button| {
+                                    sender.input(MsvddCurveViewerMsg::SetPropagationExperimental(
+                                        button.is_active(),
+                                    ));
+                                },
+                            },
+
                             gtk::Box {
                                 set_orientation: gtk::Orientation::Horizontal,
                                 set_spacing: 8,
@@ -594,10 +646,18 @@ impl relm4::Component for MsvddCurveViewer {
                                     set_xalign: 0.0,
                                     set_label: &fl!(I18N, "msvdd-vf-propagation-ratio"),
                                 },
+                                gtk::Scale {
+                                    set_adjustment: model.propagation_ratio_adjustment.as_ref().unwrap(),
+                                    set_orientation: gtk::Orientation::Horizontal,
+                                    set_hexpand: true,
+                                    set_draw_value: false,
+                                    #[watch]
+                                    set_sensitive: model.propagation_editable(),
+                                },
                                 gtk::SpinButton {
                                     set_adjustment: model.propagation_ratio_adjustment.as_ref().unwrap(),
-                                    set_digits: 6,
-                                    set_width_chars: 12,
+                                    set_digits: 9,
+                                    set_width_chars: 15,
                                     #[watch]
                                     set_sensitive: model.propagation_editable(),
                                     connect_value_changed[sender] => move |button| {
@@ -606,10 +666,31 @@ impl relm4::Component for MsvddCurveViewer {
                                         ));
                                     },
                                 },
+                                #[name = "propagation_raw_label"]
                                 gtk::Label {
-                                    set_label: &fl!(I18N, "msvdd-vf-propagation-local-note"),
-                                    set_wrap: true,
+                                    set_width_chars: 12,
                                     set_xalign: 0.0,
+                                    add_css_class: "monospace",
+                                },
+                            },
+
+                            gtk::Label {
+                                set_label: &fl!(I18N, "msvdd-vf-propagation-local-note"),
+                                set_wrap: true,
+                                set_xalign: 0.0,
+                            },
+
+                            #[name = "propagation_drawing_area"]
+                            gtk::DrawingArea {
+                                set_height_request: 260,
+                                set_hexpand: true,
+                                set_draw_func[model] => move |_, ctx, width, height| {
+                                    model.draw_propagation_chart(
+                                        ctx,
+                                        width,
+                                        height,
+                                        PlotColorScheme::current(),
+                                    );
                                 },
                             },
                         },
@@ -697,10 +778,9 @@ impl relm4::Component for MsvddCurveViewer {
             MsvddCurveViewerMsg::EditDomain(domain) => {
                 self.select_edit_domain(domain);
             }
-            MsvddCurveViewerMsg::SetDomainOffsetMhz(value) => {
-                if self.domain_editable() {
+            MsvddCurveViewerMsg::SetDomainOffsetMhz(domain, value) => {
+                if self.domain_offset_editable(domain) {
                     let value = mhz_to_khz(value);
-                    let domain = self.edit_domain.get();
                     if self.draft_domain_offset(domain) != Some(value)
                         && let Some(draft) = self.draft.borrow_mut().as_mut()
                     {
@@ -752,6 +832,15 @@ impl relm4::Component for MsvddCurveViewer {
                         draft.gpc_to_xbar_ratio_u16_16 = Some(value);
                         self.mark_draft_changed();
                     }
+                }
+            }
+            MsvddCurveViewerMsg::SetPropagationExperimental(enabled) => {
+                if self.contract_verified()
+                    && self.propagation_experimental() != enabled
+                    && let Some(draft) = self.draft.borrow_mut().as_mut()
+                {
+                    draft.allow_unverified_propagation_control = enabled;
+                    self.mark_draft_changed();
                 }
             }
             MsvddCurveViewerMsg::SetNvdExperimental(enabled) => {
@@ -845,11 +934,15 @@ impl relm4::Component for MsvddCurveViewer {
         widgets
             .propagation_summary_label
             .set_label(&self.propagation_text());
+        widgets
+            .propagation_raw_label
+            .set_label(&self.propagation_raw_text());
         self.update_view(widgets, sender);
     }
 
     fn post_view() {
         drawing_area.queue_draw();
+        propagation_drawing_area.queue_draw();
     }
 }
 
@@ -859,7 +952,8 @@ impl MsvddCurveViewer {
             global_settings_changed,
             visible_range_start: Some(gtk::Adjustment::new(30.0, 0.0, 100.0, 1.0, 10.0, 0.0)),
             visible_range_end: Some(gtk::Adjustment::new(100.0, 0.0, 100.0, 1.0, 10.0, 0.0)),
-            domain_offset_adjustment: Some(gtk::Adjustment::new(0.0, -1.0, 1.0, 7.5, 15.0, 0.0)),
+            xbar_offset_adjustment: Some(gtk::Adjustment::new(0.0, -1.0, 1.0, 7.5, 15.0, 0.0)),
+            sys_offset_adjustment: Some(gtk::Adjustment::new(0.0, -1.0, 1.0, 7.5, 15.0, 0.0)),
             point_index_adjustment: Some(gtk::Adjustment::new(0.0, 0.0, 0.0, 1.0, 10.0, 0.0)),
             point_offset_adjustment: Some(gtk::Adjustment::new(
                 0.0,
@@ -970,6 +1064,25 @@ impl MsvddCurveViewer {
         })
     }
 
+    fn domain_offset_editable(&self, selected: NvidiaClockDomain) -> bool {
+        if !self.contract_verified()
+            || !matches!(selected, NvidiaClockDomain::Xbar | NvidiaClockDomain::Sys)
+        {
+            return false;
+        }
+        self.info.borrow().as_ref().is_some_and(|info| {
+            info.domains
+                .iter()
+                .find(|domain| domain.domain == selected)
+                .is_some_and(|domain| {
+                    matches!(
+                        (domain.clock_offset_min_khz, domain.clock_offset_max_khz),
+                        (Some(min), Some(max)) if min <= max
+                    )
+                })
+        })
+    }
+
     fn msvdd_editable(&self) -> bool {
         self.contract_verified() && self.msvdd_range().is_some()
     }
@@ -996,7 +1109,7 @@ impl MsvddCurveViewer {
                 .as_ref()
                 .and_then(|info| info.gpc_to_xbar_propagation.as_ref())
                 .is_some_and(|propagation| {
-                    propagation.physical_adoption_validated
+                    (propagation.physical_adoption_validated || self.propagation_experimental())
                         && matches!(
                             (
                                 propagation.validated_min_ratio_u16_16,
@@ -1005,6 +1118,13 @@ impl MsvddCurveViewer {
                             (Some(min), Some(max)) if min <= max
                         )
                 })
+    }
+
+    fn propagation_experimental(&self) -> bool {
+        self.draft
+            .borrow()
+            .as_ref()
+            .is_some_and(|draft| draft.allow_unverified_propagation_control)
     }
 
     fn selected_domain_snapshot(&self) -> Option<NvidiaVfDomain> {
@@ -1065,13 +1185,15 @@ impl MsvddCurveViewer {
 
     fn sync_adjustments(&self) {
         let (
-            Some(domain_offset_adjustment),
+            Some(xbar_offset_adjustment),
+            Some(sys_offset_adjustment),
             Some(point_index_adjustment),
             Some(point_offset_adjustment),
             Some(msvdd_offset_adjustment),
             Some(propagation_ratio_adjustment),
         ) = (
-            self.domain_offset_adjustment.as_ref(),
+            self.xbar_offset_adjustment.as_ref(),
+            self.sys_offset_adjustment.as_ref(),
             self.point_index_adjustment.as_ref(),
             self.point_offset_adjustment.as_ref(),
             self.msvdd_offset_adjustment.as_ref(),
@@ -1080,16 +1202,11 @@ impl MsvddCurveViewer {
         else {
             return;
         };
+        self.sync_domain_offset_adjustment(NvidiaClockDomain::Xbar, xbar_offset_adjustment);
+        self.sync_domain_offset_adjustment(NvidiaClockDomain::Sys, sys_offset_adjustment);
         let Some(domain) = self.selected_domain_snapshot() else {
             return;
         };
-        if let (Some(min), Some(max)) = (domain.clock_offset_min_khz, domain.clock_offset_max_khz) {
-            domain_offset_adjustment.set_lower(f64::from(min) / 1000.0);
-            domain_offset_adjustment.set_upper(f64::from(max) / 1000.0);
-        }
-        if let Some(value) = self.draft_domain_offset(domain.domain) {
-            domain_offset_adjustment.set_value(f64::from(value) / 1000.0);
-        }
 
         point_index_adjustment.set_upper(domain.points.len().saturating_sub(1) as f64);
         point_index_adjustment.set_value(f64::from(self.selected_point.get()));
@@ -1123,6 +1240,27 @@ impl MsvddCurveViewer {
         {
             propagation_ratio_adjustment.set_lower(u16_16_to_ratio(min));
             propagation_ratio_adjustment.set_upper(u16_16_to_ratio(max));
+        }
+    }
+
+    fn sync_domain_offset_adjustment(
+        &self,
+        selected: NvidiaClockDomain,
+        adjustment: &gtk::Adjustment,
+    ) {
+        let info = self.info.borrow();
+        let Some(domain) = info
+            .as_ref()
+            .and_then(|info| info.domains.iter().find(|domain| domain.domain == selected))
+        else {
+            return;
+        };
+        if let (Some(min), Some(max)) = (domain.clock_offset_min_khz, domain.clock_offset_max_khz) {
+            adjustment.set_lower(f64::from(min) / 1000.0);
+            adjustment.set_upper(f64::from(max) / 1000.0);
+        }
+        if let Some(value) = self.draft_domain_offset(selected) {
+            adjustment.set_value(f64::from(value) / 1000.0);
         }
     }
 
@@ -1346,14 +1484,40 @@ impl MsvddCurveViewer {
 
     fn propagation_text(&self) -> String {
         let info = self.info.borrow();
-        let Some(propagation) = info
-            .as_ref()
-            .and_then(|info| info.gpc_to_xbar_propagation.as_ref())
-        else {
+        let Some(snapshot) = info.as_ref() else {
+            return fl!(I18N, "msvdd-vf-unavailable");
+        };
+        let Some(propagation) = snapshot.gpc_to_xbar_propagation.as_ref() else {
             return fl!(I18N, "msvdd-vf-unavailable");
         };
         let runtime_ratio = u16_16_to_ratio(propagation.ratio_u16_16);
         let draft_ratio = self.draft_propagation_ratio();
+        let measured = |selected| {
+            snapshot
+                .domains
+                .iter()
+                .find(|domain| domain.domain == selected)
+                .and_then(|domain| domain.measured_clock_khz)
+        };
+        let gpc_measured = measured(NvidiaClockDomain::Gpc);
+        let xbar_measured = measured(NvidiaClockDomain::Xbar);
+        let format_clock = |clock: Option<u32>| {
+            clock.map_or_else(
+                || fl!(I18N, "msvdd-vf-value-unavailable"),
+                |clock| format!("{:.3} MHz", f64::from(clock) / 1000.0),
+            )
+        };
+        let format_candidate = |ratio| {
+            gpc_measured.map_or_else(
+                || fl!(I18N, "msvdd-vf-value-unavailable"),
+                |gpc| {
+                    format!(
+                        "{:.3} MHz",
+                        propagation_candidate_khz(gpc, ratio) as f64 / 1000.0
+                    )
+                },
+            )
+        };
         let override_mode = propagation.override_topology_id.map_or_else(
             || fl!(I18N, "msvdd-vf-propagation-auto"),
             |id| fl!(I18N, "msvdd-vf-propagation-override", id = id),
@@ -1372,6 +1536,18 @@ impl MsvddCurveViewer {
                 || fl!(I18N, "msvdd-vf-value-unavailable"),
                 |raw| format!("0x{raw:08x} = {:.9}", u16_16_to_ratio(raw)),
             ),
+            gpc = format_clock(gpc_measured),
+            xbar = format_clock(xbar_measured),
+            runtime_candidate = format_candidate(propagation.ratio_u16_16),
+            draft_candidate = draft_ratio
+                .map_or_else(|| fl!(I18N, "msvdd-vf-value-unavailable"), format_candidate,),
+        )
+    }
+
+    fn propagation_raw_text(&self) -> String {
+        self.draft_propagation_ratio().map_or_else(
+            || fl!(I18N, "msvdd-vf-value-unavailable"),
+            |raw| format!("0x{raw:08x}"),
         )
     }
 
@@ -1560,6 +1736,154 @@ impl MsvddCurveViewer {
         if changed {
             self.mark_draft_changed();
         }
+    }
+
+    fn draw_propagation_chart(
+        &self,
+        ctx: &cairo::Context,
+        width: i32,
+        height: i32,
+        colors: PlotColorScheme,
+    ) {
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        let info = self.info.borrow();
+        let Some(info) = info.as_ref() else {
+            return;
+        };
+        let Some(propagation) = info.gpc_to_xbar_propagation.as_ref() else {
+            return;
+        };
+        let Some(gpc) = info
+            .domains
+            .iter()
+            .find(|domain| domain.domain == NvidiaClockDomain::Gpc)
+        else {
+            return;
+        };
+        let (start, end) = self.visible_point_bounds(gpc.points.len());
+        if start >= end {
+            return;
+        }
+        let runtime_ratio = propagation.ratio_u16_16;
+        let draft_ratio = self.draft_propagation_ratio().unwrap_or(runtime_ratio);
+        let runtime: Vec<_> = gpc.points[start..end]
+            .iter()
+            .map(|point| {
+                (
+                    i64::from(point.effective_freq_khz) / 1000,
+                    i64::from(propagation_candidate_khz(
+                        point.effective_freq_khz,
+                        runtime_ratio,
+                    )) / 1000,
+                )
+            })
+            .collect();
+        let draft: Vec<_> = gpc.points[start..end]
+            .iter()
+            .map(|point| {
+                (
+                    i64::from(point.effective_freq_khz) / 1000,
+                    i64::from(propagation_candidate_khz(
+                        point.effective_freq_khz,
+                        draft_ratio,
+                    )) / 1000,
+                )
+            })
+            .collect();
+        let physical = gpc.measured_clock_khz.zip(
+            info.domains
+                .iter()
+                .find(|domain| domain.domain == NvidiaClockDomain::Xbar)
+                .and_then(|domain| domain.measured_clock_khz),
+        );
+        let mut coords = runtime.clone();
+        coords.extend(draft.iter().copied());
+        if let Some((gpc_khz, xbar_khz)) = physical {
+            coords.push((i64::from(gpc_khz) / 1000, i64::from(xbar_khz) / 1000));
+        }
+        let Some(min_x) = coords.iter().map(|point| point.0).min() else {
+            return;
+        };
+        let Some(max_x) = coords.iter().map(|point| point.0).max() else {
+            return;
+        };
+        let Some(min_y) = coords.iter().map(|point| point.1).min() else {
+            return;
+        };
+        let Some(max_y) = coords.iter().map(|point| point.1).max() else {
+            return;
+        };
+        let x_padding = ((max_x - min_x) / 20).max(25);
+        let y_padding = ((max_y - min_y) / 20).max(25);
+        let backend = CairoBackend::new(ctx, (width as u32, height as u32)).unwrap();
+        let root = backend.into_drawing_area();
+        root.fill(&colors.background).unwrap();
+        let mut chart = ChartBuilder::on(&root)
+            .x_label_area_size(42)
+            .y_label_area_size(90)
+            .margin(24)
+            .build_cartesian_2d(
+                min_x.saturating_sub(x_padding)..max_x.saturating_add(x_padding).max(min_x + 1),
+                min_y.saturating_sub(y_padding)..max_y.saturating_add(y_padding).max(min_y + 1),
+            )
+            .unwrap();
+        chart
+            .configure_mesh()
+            .axis_style(colors.border_secondary)
+            .bold_line_style(colors.border)
+            .x_label_style(("sans-serif", 12, &colors.text))
+            .y_label_style(("sans-serif", 12, &colors.text))
+            .x_desc(fl!(I18N, "msvdd-vf-propagation-gpc-axis"))
+            .y_desc(fl!(I18N, "msvdd-vf-propagation-xbar-axis"))
+            .draw()
+            .unwrap();
+
+        let runtime_color = colors.text.mix(0.55);
+        chart
+            .draw_series(LineSeries::new(
+                runtime,
+                ShapeStyle::from(&runtime_color).stroke_width(2),
+            ))
+            .unwrap()
+            .label(fl!(I18N, "msvdd-vf-propagation-runtime-line"))
+            .legend(move |(x, y)| {
+                Rectangle::new([(x - 15, y + 2), (x, y - 1)], runtime_color.filled())
+            });
+        if draft_ratio != runtime_ratio {
+            let draft_color = colors.accent_bg;
+            chart
+                .draw_series(LineSeries::new(
+                    draft,
+                    ShapeStyle::from(&draft_color).stroke_width(3),
+                ))
+                .unwrap()
+                .label(fl!(I18N, "msvdd-vf-propagation-draft-line"))
+                .legend(move |(x, y)| {
+                    Rectangle::new([(x - 15, y + 2), (x, y - 1)], draft_color.filled())
+                });
+        }
+        if let Some((gpc_khz, xbar_khz)) = physical {
+            let physical_color = colors.warning;
+            chart
+                .draw_series(std::iter::once(Circle::new(
+                    (i64::from(gpc_khz) / 1000, i64::from(xbar_khz) / 1000),
+                    5,
+                    physical_color.filled(),
+                )))
+                .unwrap()
+                .label(fl!(I18N, "msvdd-vf-propagation-physical-point"))
+                .legend(move |(x, y)| Circle::new((x - 7, y), 4, physical_color.filled()));
+        }
+        chart
+            .configure_series_labels()
+            .position(SeriesLabelPosition::UpperLeft)
+            .label_font(("sans-serif", 12, &colors.text))
+            .background_style(colors.background.mix(0.75))
+            .draw()
+            .unwrap();
+        root.present().unwrap();
     }
 
     fn draw_chart(&self, ctx: &cairo::Context, width: i32, height: i32, colors: PlotColorScheme) {
@@ -1948,6 +2272,11 @@ fn ratio_to_u16_16(value: f64) -> u32 {
     (value * 65_536.0).round().clamp(0.0, f64::from(u32::MAX)) as u32
 }
 
+fn propagation_candidate_khz(gpc_khz: u32, ratio_u16_16: u32) -> u32 {
+    let candidate = (u64::from(gpc_khz) * u64::from(ratio_u16_16) + (1 << 15)) >> 16;
+    candidate.min(u64::from(u32::MAX)) as u32
+}
+
 fn optional_signed(value: Option<i32>) -> String {
     value.map_or_else(
         || fl!(I18N, "msvdd-vf-value-unavailable"),
@@ -1981,8 +2310,8 @@ fn value_range(values: impl Iterator<Item = i32>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        MsvddCurveViewer, draft_from_runtime, optional_signed, ratio_to_u16_16, u16_16_to_ratio,
-        value_range,
+        MsvddCurveViewer, draft_from_runtime, optional_signed, propagation_candidate_khz,
+        ratio_to_u16_16, u16_16_to_ratio, value_range,
     };
     use crate::app::graphs_window::plot::PlotColorScheme;
     use lact_schema::{
@@ -2047,6 +2376,11 @@ mod tests {
                     180_000,
                 ),
                 domain(NvidiaClockDomain::Nvd, &[475_000, 550_000], 160_000),
+                domain(
+                    NvidiaClockDomain::Gpc,
+                    &[450_000, 500_000, 550_000, 600_000],
+                    3_000_000,
+                ),
             ],
             voltage_rails: vec![NvidiaVoltageRailStatus {
                 rail: 1,
@@ -2067,6 +2401,9 @@ mod tests {
                 relation_type: 3,
                 bidirectional: true,
                 ratio_u16_16: 0x0000_e660,
+                validated_min_ratio_u16_16: Some(0x0000_e560),
+                validated_max_ratio_u16_16: Some(0x0000_f333),
+                physical_adoption_validated: false,
                 ..Default::default()
             }),
             ..Default::default()
@@ -2082,6 +2419,8 @@ mod tests {
         assert_eq!(value_range([1_000, 1_000].into_iter()), "+1000");
         assert_eq!(optional_signed(None), "Unavailable");
         assert_eq!(ratio_to_u16_16(u16_16_to_ratio(0x0000_e660)), 0x0000_e660);
+        assert_eq!(propagation_candidate_khz(3_000_000, 0x0001_0000), 3_000_000);
+        assert_eq!(propagation_candidate_khz(3_000_000, 0x0000_e660), 2_699_707);
     }
 
     #[test]
@@ -2239,6 +2578,52 @@ mod tests {
         viewer.select_edit_domain(NvidiaClockDomain::Gpc);
         assert_eq!(viewer.edit_domain.get(), NvidiaClockDomain::Sys);
         assert_eq!(*viewer.draft.borrow(), before);
+    }
+
+    #[test]
+    fn xbar_and_sys_domain_sliders_keep_independent_values() {
+        let viewer = MsvddCurveViewer::default();
+        viewer.load_snapshot(Some(test_info()), None);
+        {
+            let mut draft = viewer.draft.borrow_mut();
+            let draft = draft.as_mut().unwrap();
+            draft
+                .domains
+                .get_mut(&NvidiaClockDomain::Xbar)
+                .unwrap()
+                .frequency_offset_khz = Some(125_000);
+            draft
+                .domains
+                .get_mut(&NvidiaClockDomain::Sys)
+                .unwrap()
+                .frequency_offset_khz = Some(-75_000);
+        }
+        assert_eq!(
+            viewer.draft_domain_offset(NvidiaClockDomain::Xbar),
+            Some(125_000)
+        );
+        assert_eq!(
+            viewer.draft_domain_offset(NvidiaClockDomain::Sys),
+            Some(-75_000)
+        );
+        assert!(viewer.domain_offset_editable(NvidiaClockDomain::Xbar));
+        assert!(viewer.domain_offset_editable(NvidiaClockDomain::Sys));
+        assert!(!viewer.domain_offset_editable(NvidiaClockDomain::Nvd));
+    }
+
+    #[test]
+    fn propagation_requires_explicit_opt_in_when_physical_adoption_is_unverified() {
+        let viewer = MsvddCurveViewer::default();
+        viewer.load_snapshot(Some(test_info()), None);
+        assert!(!viewer.propagation_editable());
+
+        viewer
+            .draft
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .allow_unverified_propagation_control = true;
+        assert!(viewer.propagation_editable());
     }
 
     #[test]
@@ -2449,5 +2834,6 @@ mod tests {
         let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 900, 600).unwrap();
         let context = cairo::Context::new(&surface).unwrap();
         viewer.draw_chart(&context, 900, 600, PlotColorScheme::default());
+        viewer.draw_propagation_chart(&context, 900, 300, PlotColorScheme::default());
     }
 }
