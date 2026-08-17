@@ -215,6 +215,37 @@ impl DriverHandle {
         self.get_fb_info(NV2080_CTRL_FB_INFO_INDEX_L2CACHE_SIZE)
     }
 
+    /// Execute an RM control whose private, driver-branch-specific payload is
+    /// represented as bytes. Callers must validate the ABI contract before
+    /// invoking this method. The buffer is both the request and the response.
+    pub(crate) fn query_private_control(&self, cmd: u32, params: &mut [u8]) -> anyhow::Result<()> {
+        let mut request = NVOS54_PARAMETERS {
+            hClient: self.client_handle,
+            hObject: self.subdevice_handle,
+            cmd,
+            flags: 0,
+            params: params.as_mut_ptr().cast(),
+            paramsSize: params
+                .len()
+                .try_into()
+                .context("Private Nvidia control payload is too large")?,
+            status: 0,
+        };
+
+        unsafe {
+            rm_control_nvos54(self.nvidiactl_fd.as_raw_fd(), &raw mut request)?;
+        }
+
+        if request.status != 0 {
+            bail!(
+                "Private Nvidia request 0x{cmd:08x} failed with status 0x{:08x}",
+                request.status
+            );
+        }
+
+        Ok(())
+    }
+
     #[cfg(feature = "display-info")]
     pub fn get_dp_link_config(
         &self,

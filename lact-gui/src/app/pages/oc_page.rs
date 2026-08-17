@@ -1,4 +1,5 @@
 mod clocks_frame;
+mod msvdd_curve;
 mod performance_frame;
 mod power_cap_section;
 mod power_states;
@@ -16,8 +17,9 @@ use amdgpu_sysfs::gpu_handle::{
 use clocks_frame::{ClocksFrame, ClocksFrameMsg};
 use gtk::prelude::{BoxExt, OrientableExt, WidgetExt};
 use indexmap::IndexMap;
-use lact_schema::config;
+use lact_schema::config::{self, BlackwellControlConfiguration};
 use lact_schema::{ClocksTable, DeviceInfo, PowerStates};
+use msvdd_curve::{MsvddCurveViewer, MsvddCurveViewerMsg};
 use nvml_wrapper::enums::device::PowerMizerMode;
 use performance_frame::{PerformanceFrame, PerformanceFrameMsg};
 use power_cap_section::{PowerCapMsg, PowerCapSection};
@@ -39,6 +41,7 @@ pub struct OcPage {
     clocks_frame: relm4::Controller<ClocksFrame>,
 
     vf_curve_editor: relm4::Controller<VfCurveEditor>,
+    msvdd_curve_viewer: relm4::Controller<MsvddCurveViewer>,
 }
 
 #[derive(Debug)]
@@ -47,7 +50,10 @@ pub enum OcPageMsg {
         update: PageUpdate,
         initial: bool,
     },
-    ClocksTable(Option<ClocksTable>),
+    ClocksTable {
+        table: Option<ClocksTable>,
+        blackwell_config: Option<Box<BlackwellControlConfiguration>>,
+    },
     ProfileModesTable(Option<PowerProfileModesTable>),
     PowerStates {
         pstates: PowerStates,
@@ -55,6 +61,7 @@ pub enum OcPageMsg {
     },
     PerformanceLevelChanged,
     ShowVfCurveEditor,
+    ShowMsvddCurveViewer,
 }
 
 #[relm4::component(pub)]
@@ -106,7 +113,8 @@ impl relm4::Component for OcPage {
         let performance_frame =
             PerformanceFrame::launch_default().forward(sender.input_sender(), |msg| msg);
 
-        let vf_curve_editor = VfCurveEditor::detach(settings_changed);
+        let vf_curve_editor = VfCurveEditor::detach(settings_changed.clone());
+        let msvdd_curve_viewer = MsvddCurveViewer::detach(settings_changed);
 
         let model = Self {
             stats_section,
@@ -116,6 +124,7 @@ impl relm4::Component for OcPage {
             power_states_frame,
             clocks_frame,
             vf_curve_editor,
+            msvdd_curve_viewer,
         };
 
         let widgets = view_output!();
@@ -176,13 +185,20 @@ impl relm4::Component for OcPage {
                         .emit(ClocksFrameMsg::VramRatio(vram_clock_ratio));
                 }
             },
-            OcPageMsg::ClocksTable(table) => {
+            OcPageMsg::ClocksTable {
+                table,
+                blackwell_config,
+            } => {
                 let table = table.map(Arc::new);
 
                 self.clocks_frame
                     .emit(ClocksFrameMsg::Clocks(table.clone()));
                 self.vf_curve_editor
                     .emit(VfCurveEditorMsg::Clocks(table.clone()));
+                self.msvdd_curve_viewer.emit(MsvddCurveViewerMsg::Clocks {
+                    table: table.clone(),
+                    configured: blackwell_config,
+                });
             }
             OcPageMsg::ProfileModesTable(modes_table) => {
                 self.performance_frame
@@ -216,6 +232,9 @@ impl relm4::Component for OcPage {
             }
             OcPageMsg::ShowVfCurveEditor => {
                 self.vf_curve_editor.emit(VfCurveEditorMsg::Show);
+            }
+            OcPageMsg::ShowMsvddCurveViewer => {
+                self.msvdd_curve_viewer.emit(MsvddCurveViewerMsg::Show);
             }
         }
 
@@ -257,6 +276,10 @@ impl OcPage {
 
         if !self.vf_curve_editor.model().is_empty() {
             config.gpu_vf_curve = self.vf_curve_editor.model().get_configured_curve();
+        }
+
+        if let Some(blackwell_control) = self.msvdd_curve_viewer.model().get_draft_config() {
+            config.blackwell_control = Some(blackwell_control);
         }
     }
 

@@ -1,3 +1,4 @@
+mod blackwell_vf;
 mod driver;
 pub mod nvapi;
 
@@ -22,17 +23,18 @@ use indexmap::IndexMap;
 use lact_schema::{
     ActivePowerStates, CacheInfo, ClocksInfo, ClocksTable, ClockspeedStats, DeviceApiInfo,
     DeviceFlag, DeviceInfo, DeviceStats, DeviceType, DrmInfo, DrmMemoryInfo, FanControlMode,
-    FanStats, IntelDrmInfo, LinkInfo, NvidiaClockOffset, NvidiaClocksTable, NvidiaThermalInfo,
-    NvidiaVfPoint, NvidiaVoltageBoost, PmfwInfo, PowerState, PowerStates, PowerStats, ProcessInfo,
-    ProcessList, ProcessType, ProcessUtilizationType, TemperatureEntry, VoltageStats, VramStats,
-    config::{CurvePoint, FanControlSettings, FanCurve, GpuConfig},
+    FanStats, IntelDrmInfo, LinkInfo, NvidiaClockOffset, NvidiaClocksTable,
+    NvidiaPrivateApiContract, NvidiaPrivateApiState, NvidiaThermalInfo, NvidiaVfPoint,
+    NvidiaVoltageBoost, PmfwInfo, PowerState, PowerStates, PowerStats, ProcessInfo, ProcessList,
+    ProcessType, ProcessUtilizationType, TemperatureEntry, VoltageStats, VramStats,
+    config::{BlackwellControlConfiguration, CurvePoint, FanControlSettings, FanCurve, GpuConfig},
 };
 use nvapi::NvApi;
 use nvml_wrapper::{
     Device, Nvml,
     bitmasks::device::{PowerMizerModes, ThrottleReasons},
     enum_wrappers::device::{Clock, PerformanceState, TemperatureSensor, TemperatureThreshold},
-    enums::device::{GpuLockedClocksSetting, PowerMizerMode, UsedGpuMemory},
+    enums::device::{DeviceArchitecture, GpuLockedClocksSetting, PowerMizerMode, UsedGpuMemory},
     error::NvmlError,
 };
 use std::{
@@ -76,6 +78,12 @@ pub struct NvidiaGpuController {
     voltage_boost_written: Cell<bool>,
     // Used as the initial value on cards which do not report base VF points themselves (Turing)
     base_vf_curve: RefCell<Option<Vec<NvidiaVfPoint>>>,
+    // A live ROM read toggles the PCI ROM sysfs gate, so fingerprint once per
+    // daemon/controller lifetime rather than on every clocks refresh.
+    blackwell_vf_contract: RefCell<Option<NvidiaPrivateApiContract>>,
+    // Complete driver-returned domain and V/F preimages captured before the
+    // currently applied contract-bound Blackwell transaction.
+    blackwell_control_restore: RefCell<Option<blackwell_vf::BlackwellControlRestorePoint>>,
 }
 
 impl NvidiaGpuController {
@@ -152,6 +160,8 @@ impl NvidiaGpuController {
             vf_curve_written: Cell::new(false),
             voltage_boost_written: Cell::new(false),
             base_vf_curve: RefCell::new(None),
+            blackwell_vf_contract: RefCell::new(None),
+            blackwell_control_restore: RefCell::new(None),
         })
     }
 
@@ -159,6 +169,76 @@ impl NvidiaGpuController {
         self.nvml
             .device_by_pci_bus_id(self.common.pci_slot_name.as_str())
             .expect("Can no longer get device")
+    }
+
+    fn blackwell_contract(&self) -> NvidiaPrivateApiContract {
+        self.blackwell_vf_contract
+            .borrow_mut()
+            .get_or_insert_with(|| {
+                let device = self.device();
+                blackwell_vf::inspect_contract(
+                    self.nvml.sys_driver_version().ok(),
+                    device.vbios_version().ok(),
+                    &self.common.pci_slot_name,
+                )
+            })
+            .clone()
+    }
+
+    fn apply_blackwell_domain_control(
+        &self,
+        config: &BlackwellControlConfiguration,
+    ) -> anyhow::Result<()> {
+        let has_supported_request = config.gpc_to_xbar_ratio_u16_16.is_some()
+            || config.domains.iter().any(|(domain, config)| match domain {
+                lact_schema::NvidiaClockDomain::Xbar | lact_schema::NvidiaClockDomain::Sys => {
+                    config.frequency_offset_khz.is_some()
+                        || config.msvdd_offset_uv.is_some()
+                        || !config.point_offsets_khz.is_empty()
+                }
+                lact_schema::NvidiaClockDomain::Nvd => config.msvdd_offset_uv.is_some(),
+                lact_schema::NvidiaClockDomain::Gpc => false,
+            });
+        if !has_supported_request {
+            return Ok(());
+        }
+
+        let driver = self
+            .driver_handle
+            .as_ref()
+            .context("Nvidia driver handle is unavailable for Blackwell domain control")?;
+        match blackwell_vf::apply_domain_control(driver, self.blackwell_contract(), config)? {
+            blackwell_vf::DomainControlApply::Skipped(reason) => {
+                warn!("Blackwell clock-domain request remains unapplied: {reason}");
+            }
+            blackwell_vf::DomainControlApply::Unchanged => {}
+            blackwell_vf::DomainControlApply::Applied(restore_point) => {
+                self.blackwell_control_restore.replace(Some(restore_point));
+            }
+        }
+        Ok(())
+    }
+
+    fn reset_blackwell_domain_control(&self) -> anyhow::Result<()> {
+        let Some(restore_point) = self.blackwell_control_restore.borrow_mut().take() else {
+            return Ok(());
+        };
+        let restore_result = self
+            .driver_handle
+            .as_ref()
+            .context("Nvidia driver handle disappeared before Blackwell restore")
+            .and_then(|driver| {
+                blackwell_vf::restore_domain_control(
+                    driver,
+                    self.blackwell_contract(),
+                    &restore_point,
+                )
+            });
+        if let Err(err) = restore_result {
+            self.blackwell_control_restore.replace(Some(restore_point));
+            return Err(err);
+        }
+        Ok(())
     }
 
     fn get_nvidia_thermal_info(&self) -> NvidiaThermalInfo {
@@ -1153,6 +1233,45 @@ impl GpuController for NvidiaGpuController {
             .inspect_err(|err| warn!("could not get VF curve: {err:#}"))
             .unwrap_or_default();
 
+        let multi_domain_vf = if device.architecture().ok() == Some(DeviceArchitecture::Blackwell) {
+            self.driver_handle.as_ref().map(|driver| {
+                let contract = self.blackwell_contract();
+                let fallback_contract = contract.clone();
+                let mut snapshot = blackwell_vf::read(driver, contract).unwrap_or_else(|err| {
+                    warn!("could not read Blackwell multi-domain V/F state: {err:#}");
+                    blackwell_vf::unavailable(
+                        fallback_contract,
+                        format!("fresh multi-domain read failed: {err:#}"),
+                    )
+                });
+                if snapshot.contract.state == NvidiaPrivateApiState::Verified {
+                    match self.nvapi.as_ref() {
+                        Some((nvapi, handle)) => {
+                            match unsafe {
+                                nvapi.blackwell_voltage_rails_get_status_610_57_04(*handle)
+                            } {
+                                Ok(rails) => snapshot.voltage_rails = rails,
+                                Err(err) => {
+                                    let reason =
+                                        format!("fresh voltage-rail STATUS failed: {err:#}");
+                                    warn!("{reason}");
+                                    snapshot.voltage_rail_status_error = Some(reason);
+                                }
+                            }
+                        }
+                        None => {
+                            snapshot.voltage_rail_status_error =
+                                Some("NvAPI is unavailable for voltage-rail STATUS".to_owned());
+                        }
+                    }
+                }
+                snapshot.read_timestamp_ms = blackwell_vf::now_ms();
+                Box::new(snapshot)
+            })
+        } else {
+            None
+        };
+
         let voltage_boost = self
             .get_voltage_boost()
             .inspect_err(|err| warn!("could not get voltage boost: {err:#}"))
@@ -1166,6 +1285,7 @@ impl GpuController for NvidiaGpuController {
             gpu_clock_range,
             vram_clock_range,
             gpu_vf_curve,
+            multi_domain_vf,
             voltage_boost,
         };
 
@@ -1270,6 +1390,13 @@ impl GpuController for NvidiaGpuController {
                     .context("Could not apply VF curve")?;
             }
 
+            if device.architecture().ok() == Some(DeviceArchitecture::Blackwell)
+                && let Some(blackwell_control) = clocks.blackwell_control.as_ref()
+            {
+                self.apply_blackwell_domain_control(blackwell_control)
+                    .context("Could not apply Blackwell clock-domain controls")?;
+            }
+
             if let Some(percent) = clocks.voltage_boost
                 && let Err(err) = self.apply_voltage_boost(percent)
             {
@@ -1354,6 +1481,9 @@ impl GpuController for NvidiaGpuController {
     }
 
     fn reset_clocks(&self) -> anyhow::Result<()> {
+        self.reset_blackwell_domain_control()
+            .context("Could not restore Blackwell control preimages")?;
+
         let mut device = self.device();
 
         if let Ok(supported_pstates) = device.supported_performance_states() {

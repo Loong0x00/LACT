@@ -10,6 +10,7 @@ use crate::bindings::nvidia::{
     NvU8, NvU16, NvU32, NvU64,
 };
 use anyhow::{Context, bail};
+use lact_schema::NvidiaVoltageRailStatus;
 use nvml_wrapper::enums::device::DeviceArchitecture;
 use std::{
     ffi::{CStr, c_char, c_uint},
@@ -38,7 +39,22 @@ const QUERY_NVAPI_GPU_CLOCK_CLIENT_CLK_VF_POINTS_GET_CONTROL: u32 = 0x23f1b133;
 const QUERY_NVAPI_GPU_REGISTER_OP: u32 = 0x2eb3c140;
 const QUERY_NVAPI_GPU_GET_ALL_CLOCKS: u32 = 0x1BD69F49;
 
+const VALIDATED_610_57_04_QUERY_INTERFACE_VA: usize = 0x8aa0;
+const VALIDATED_610_57_04_VOLT_RAIL_STATUS_WRAPPER_VA: usize = 0x192e0;
+const VOLT_RAIL_STATUS_SIZE: usize = 0x1620;
+const VOLT_RAIL_STATUS_VERSION: u32 = (2 << 16) | 0x1620;
+const VOLT_RAIL_MASK: u32 = 0x3;
+const VOLT_RAIL_RECORD_BASE: usize = 0xa0;
+const VOLT_RAIL_RECORD_STRIDE: usize = 0xac;
+
 const REG_OFFSET_BLACKWELL_HOTSPOT_AGGREGATED: u32 = 0xad0aa0;
+
+fn read_u32(data: &[u8], offset: usize) -> anyhow::Result<u32> {
+    let bytes = data
+        .get(offset..offset + 4)
+        .context("NvAPI response ended before a requested u32 field")?;
+    Ok(u32::from_le_bytes(bytes.try_into().unwrap()))
+}
 
 pub const CLOCK_CLIENT_CLK_VF_POINT_TYPE_PROG: NvU32 = 0;
 
@@ -118,6 +134,60 @@ impl NvApi {
         self.physical_gpu_query(handle, &mut data, QUERY_NVAPI_VOLTAGE)?;
 
         Ok(data.rails[0].current_voltage_uv)
+    }
+
+    /// Invoke the full-hash-pinned R610.57.04 `VOLT_RAILS` `GET_STATUS` wrapper.
+    ///
+    /// The wrapper has no public query-interface ID, so its image-relative
+    /// address is necessarily branch-specific. The caller must first verify
+    /// the complete private API contract, including the library SHA-256.
+    pub(crate) unsafe fn blackwell_voltage_rails_get_status_610_57_04(
+        &self,
+        handle: NvPhysicalGpuHandle,
+    ) -> anyhow::Result<Vec<NvidiaVoltageRailStatus>> {
+        let query_interface = self
+            .lib
+            .get::<unsafe extern "C" fn(u32) -> *const ()>(QUERY_INTERFACE_FN)
+            .context("Could not locate NvAPI query interface for voltage status")?;
+        let query_interface_va = *query_interface as usize;
+        let image_base = query_interface_va
+            .checked_sub(VALIDATED_610_57_04_QUERY_INTERFACE_VA)
+            .context("NvAPI query interface address underflow")?;
+        let wrapper_va = image_base
+            .checked_add(VALIDATED_610_57_04_VOLT_RAIL_STATUS_WRAPPER_VA)
+            .context("NvAPI voltage-status wrapper address overflow")?;
+        let wrapper: unsafe extern "C" fn(NvPhysicalGpuHandle, *mut u8) -> NvAPI_Status =
+            transmute(wrapper_va);
+
+        let mut data = [0u8; VOLT_RAIL_STATUS_SIZE];
+        data[0..4].copy_from_slice(&VOLT_RAIL_STATUS_VERSION.to_le_bytes());
+        data[4..8].copy_from_slice(&VOLT_RAIL_MASK.to_le_bytes());
+        let status = wrapper(handle, data.as_mut_ptr());
+        self.handle_status(status)?;
+        if read_u32(&data, 4)? != VOLT_RAIL_MASK {
+            bail!("Unexpected Blackwell voltage-rail mask returned by NvAPI");
+        }
+
+        (0u8..2)
+            .map(|rail| {
+                let base = VOLT_RAIL_RECORD_BASE + usize::from(rail) * VOLT_RAIL_RECORD_STRIDE;
+                let sensed_uv = read_u32(&data, base + 0x24)?;
+                Ok(NvidiaVoltageRailStatus {
+                    rail,
+                    rail_type: read_u32(&data, base)?,
+                    current_default_uv: read_u32(&data, base + 0x04)?,
+                    reliability_limit_uv: read_u32(&data, base + 0x08)?,
+                    alternate_reliability_limit_uv: read_u32(&data, base + 0x0c)?,
+                    overvoltage_limit_uv: read_u32(&data, base + 0x10)?,
+                    maximum_limit_uv: read_u32(&data, base + 0x14)?,
+                    vmin_limit_uv: read_u32(&data, base + 0x18)?,
+                    margin_limit_uv: read_u32(&data, base + 0x1c)?,
+                    noise_unaware_vmin_uv: read_u32(&data, base + 0x20)?,
+                    sensed_uv: (sensed_uv != 0).then_some(sensed_uv),
+                    current_target_uv: read_u32(&data, base + 0x6c)?,
+                })
+            })
+            .collect()
     }
 
     pub unsafe fn get_voltage_boost(&self, handle: NvPhysicalGpuHandle) -> anyhow::Result<u8> {
@@ -849,4 +919,59 @@ impl std::fmt::Display for NvGpuClockDomainId {
 #[allow(clippy::cast_possible_truncation)]
 const fn make_version<T>(version: usize) -> u32 {
     (mem::size_of::<T>() | (version << 16)) as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::gpu_controller::nvidia::blackwell_vf;
+    use anyhow::{Context as _, ensure};
+    use lact_schema::NvidiaPrivateApiState;
+    use nvml_wrapper::Nvml;
+
+    #[test]
+    #[ignore = "requires the exact validated R610.57.04 Blackwell contract; read-only"]
+    fn live_blackwell_voltage_rail_status() -> anyhow::Result<()> {
+        let nvml = Nvml::init()?;
+        let device = nvml.device_by_index(0)?;
+        let pci = device.pci_info()?;
+        let contract = blackwell_vf::inspect_contract(
+            nvml.sys_driver_version().ok(),
+            device.vbios_version().ok(),
+            &pci.bus_id,
+        );
+        ensure!(
+            contract.state == NvidiaPrivateApiState::Verified,
+            "private contract is not verified: {:?}: {}",
+            contract.state,
+            contract.reason.as_deref().unwrap_or("no reason")
+        );
+        let bus = pci
+            .bus_id
+            .split(':')
+            .nth(1)
+            .context("NVML PCI bus ID has no bus component")?;
+        let bus = u32::from_str_radix(bus, 16)?;
+        let nvapi = NvApi::new()?;
+        let handle = nvapi
+            .find_matching_gpu(bus)?
+            .context("NvAPI has no GPU matching the NVML bus")?;
+        let rails = unsafe { nvapi.blackwell_voltage_rails_get_status_610_57_04(handle)? };
+        ensure!(rails.len() == 2, "expected two voltage rails");
+        for rail in &rails {
+            ensure!(rail.current_target_uv != 0, "rail target is zero");
+            eprintln!(
+                "rail{} type={} default={}uV target={}uV sensed={:?}uV limits(vmin/reliability/maximum)={}/{}/{}uV",
+                rail.rail,
+                rail.rail_type,
+                rail.current_default_uv,
+                rail.current_target_uv,
+                rail.sensed_uv,
+                rail.vmin_limit_uv,
+                rail.reliability_limit_uv,
+                rail.maximum_limit_uv,
+            );
+        }
+        Ok(())
+    }
 }

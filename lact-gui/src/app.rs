@@ -1141,8 +1141,13 @@ impl AppModel {
                 None
             }
         };
-        self.oc_page
-            .emit(OcPageMsg::ClocksTable(maybe_clocks_table));
+        self.oc_page.emit(OcPageMsg::ClocksTable {
+            table: maybe_clocks_table,
+            blackwell_config: gpu_config
+                .as_ref()
+                .and_then(|config| config.clocks_configuration.blackwell_control.clone())
+                .map(Box::new),
+        });
 
         let maybe_modes_table = match self
             .daemon_client

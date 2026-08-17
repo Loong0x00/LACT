@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
 
 use crate::{
-    FanControlMode, FanCurveMap, NvidiaThermalOptions, PmfwOptions, ProfileRule, default_fan_curve,
+    FanControlMode, FanCurveMap, NvidiaClockDomain, NvidiaPrivateApiContract,
+    NvidiaPrivateApiState, NvidiaThermalOptions, PmfwOptions, ProfileRule, default_fan_curve,
     request::{ClockspeedType, SetClocksCommand},
 };
 
@@ -90,6 +91,110 @@ pub struct ClocksConfiguration {
     pub mem_vf_curve: IndexMap<u8, CurvePoint>,
     pub voltage_offset: Option<i32>,
     pub voltage_boost: Option<i32>,
+    /// Experimental Blackwell controls are kept outside the legacy Nvidia
+    /// fields so contract quarantine cannot reinterpret an existing profile.
+    pub blackwell_control: Option<BlackwellControlConfiguration>,
+}
+
+#[skip_serializing_none]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct BlackwellControlConfiguration {
+    pub contract_binding: BlackwellContractBinding,
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub domains: IndexMap<NvidiaClockDomain, BlackwellDomainConfiguration>,
+    pub gpc_to_xbar_ratio_u16_16: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct BlackwellContractBinding {
+    pub driver_version: String,
+    pub vbios_version: String,
+    pub vbios_rom_sha256: String,
+    pub nvidia_api_sha256: String,
+    pub gsp_firmware_sha256: String,
+    #[serde(default)]
+    pub propagation_topology_fingerprint: String,
+}
+
+#[skip_serializing_none]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct BlackwellDomainConfiguration {
+    pub frequency_offset_khz: Option<i32>,
+    #[serde(
+        default,
+        skip_serializing_if = "IndexMap::is_empty",
+        deserialize_with = "int_map::deserialize"
+    )]
+    pub point_offsets_khz: IndexMap<u16, i32>,
+    pub msvdd_offset_uv: Option<i32>,
+    #[serde(default)]
+    pub experimental: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompositeOffsetState {
+    Common(i32),
+    Mixed,
+}
+
+impl BlackwellControlConfiguration {
+    /// A simple MSVDD slider is one composite draft operation over three
+    /// authoritative per-domain values, never a fourth persisted rail field.
+    pub fn set_composite_msvdd_offset(&mut self, offset_uv: i32) {
+        for domain in [
+            NvidiaClockDomain::Xbar,
+            NvidiaClockDomain::Sys,
+            NvidiaClockDomain::Nvd,
+        ] {
+            self.domains.entry(domain).or_default().msvdd_offset_uv = Some(offset_uv);
+        }
+    }
+
+    pub fn composite_msvdd_offset(&self) -> Option<CompositeOffsetState> {
+        let values = [
+            NvidiaClockDomain::Xbar,
+            NvidiaClockDomain::Sys,
+            NvidiaClockDomain::Nvd,
+        ]
+        .map(|domain| self.domains.get(&domain)?.msvdd_offset_uv);
+        let [Some(xbar), Some(sys), Some(nvd)] = values else {
+            return None;
+        };
+        Some(if xbar == sys && sys == nvd {
+            CompositeOffsetState::Common(xbar)
+        } else {
+            CompositeOffsetState::Mixed
+        })
+    }
+}
+
+impl BlackwellContractBinding {
+    pub fn from_runtime(runtime: &NvidiaPrivateApiContract) -> Option<Self> {
+        if runtime.state != NvidiaPrivateApiState::Verified {
+            return None;
+        }
+        Some(Self {
+            driver_version: runtime.driver_version.clone()?,
+            vbios_version: runtime.vbios_version.clone()?,
+            vbios_rom_sha256: runtime.vbios_rom_sha256.clone()?,
+            nvidia_api_sha256: runtime.nvidia_api_sha256.clone()?,
+            gsp_firmware_sha256: runtime.gsp_firmware_sha256.clone()?,
+            propagation_topology_fingerprint: runtime.propagation_topology_fingerprint.clone()?,
+        })
+    }
+
+    /// Automatic application is eligible only after every persisted identity
+    /// field exactly matches a fully verified current runtime contract.
+    pub fn matches_runtime(&self, runtime: &NvidiaPrivateApiContract) -> bool {
+        runtime.state == NvidiaPrivateApiState::Verified
+            && runtime.driver_version.as_deref() == Some(self.driver_version.as_str())
+            && runtime.vbios_version.as_deref() == Some(self.vbios_version.as_str())
+            && runtime.vbios_rom_sha256.as_deref() == Some(self.vbios_rom_sha256.as_str())
+            && runtime.nvidia_api_sha256.as_deref() == Some(self.nvidia_api_sha256.as_str())
+            && runtime.gsp_firmware_sha256.as_deref() == Some(self.gsp_firmware_sha256.as_str())
+            && runtime.propagation_topology_fingerprint.as_deref()
+                == Some(self.propagation_topology_fingerprint.as_str())
+    }
 }
 
 impl ClocksConfiguration {
@@ -228,7 +333,10 @@ pub fn default_fan_static_speed() -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::GpuConfig;
+    use super::{
+        BlackwellContractBinding, BlackwellControlConfiguration, CompositeOffsetState, GpuConfig,
+    };
+    use crate::{NvidiaClockDomain, NvidiaPrivateApiContract, NvidiaPrivateApiState};
 
     #[test]
     fn deserialize_config_json() {
@@ -242,5 +350,101 @@ mod tests {
                 .get(&0)
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn composite_msvdd_draft_preserves_three_authoritative_values() {
+        let mut config = BlackwellControlConfiguration::default();
+        config.set_composite_msvdd_offset(12_000);
+        assert_eq!(
+            config.composite_msvdd_offset(),
+            Some(CompositeOffsetState::Common(12_000))
+        );
+        config
+            .domains
+            .get_mut(&NvidiaClockDomain::Sys)
+            .unwrap()
+            .msvdd_offset_uv = Some(11_000);
+        assert_eq!(
+            config.composite_msvdd_offset(),
+            Some(CompositeOffsetState::Mixed)
+        );
+    }
+
+    #[test]
+    fn point_draft_does_not_change_domain_offset() {
+        let mut config = BlackwellControlConfiguration::default();
+        let domain = config.domains.entry(NvidiaClockDomain::Xbar).or_default();
+        domain.frequency_offset_khz = Some(50_000);
+        domain.point_offsets_khz.insert(17, 30_000);
+        assert_eq!(domain.frequency_offset_khz, Some(50_000));
+    }
+
+    #[test]
+    fn contract_binding_rejects_quarantine_and_fingerprint_changes() {
+        let binding = BlackwellContractBinding {
+            driver_version: "610.57.04".to_owned(),
+            vbios_version: "98.02.2E.80.50".to_owned(),
+            vbios_rom_sha256: "rom".to_owned(),
+            nvidia_api_sha256: "api".to_owned(),
+            gsp_firmware_sha256: "gsp".to_owned(),
+            propagation_topology_fingerprint: "topology".to_owned(),
+        };
+        let mut runtime = NvidiaPrivateApiContract {
+            state: NvidiaPrivateApiState::Verified,
+            driver_version: Some("610.57.04".to_owned()),
+            vbios_version: Some("98.02.2E.80.50".to_owned()),
+            vbios_rom_sha256: Some("rom".to_owned()),
+            nvidia_api_sha256: Some("api".to_owned()),
+            gsp_firmware_sha256: Some("gsp".to_owned()),
+            propagation_topology_fingerprint: Some("topology".to_owned()),
+            ..Default::default()
+        };
+        assert!(binding.matches_runtime(&runtime));
+        assert_eq!(
+            BlackwellContractBinding::from_runtime(&runtime),
+            Some(binding.clone())
+        );
+        runtime.state = NvidiaPrivateApiState::ReadOnlyQuarantined;
+        assert!(!binding.matches_runtime(&runtime));
+        assert_eq!(BlackwellContractBinding::from_runtime(&runtime), None);
+        runtime.state = NvidiaPrivateApiState::Verified;
+        runtime.vbios_rom_sha256 = Some("changed".to_owned());
+        assert!(!binding.matches_runtime(&runtime));
+        runtime.vbios_rom_sha256 = Some("rom".to_owned());
+        runtime.propagation_topology_fingerprint = Some("changed-topology".to_owned());
+        assert!(!binding.matches_runtime(&runtime));
+    }
+
+    #[test]
+    fn blackwell_control_configuration_round_trips_without_folding_unknowns_into_zero() {
+        let binding = BlackwellContractBinding {
+            driver_version: "610.57.04".to_owned(),
+            vbios_version: "98.02.2E.80.50".to_owned(),
+            vbios_rom_sha256: "rom".to_owned(),
+            nvidia_api_sha256: "api".to_owned(),
+            gsp_firmware_sha256: "gsp".to_owned(),
+            propagation_topology_fingerprint: "topology".to_owned(),
+        };
+        let mut blackwell = BlackwellControlConfiguration {
+            contract_binding: binding,
+            ..Default::default()
+        };
+        let xbar = blackwell
+            .domains
+            .entry(NvidiaClockDomain::Xbar)
+            .or_default();
+        xbar.frequency_offset_khz = Some(52_500);
+        xbar.point_offsets_khz.insert(17, -7_500);
+        // Deliberately keep the unverified rail value unavailable.
+        assert_eq!(xbar.msvdd_offset_uv, None);
+
+        let mut gpu = GpuConfig::default();
+        gpu.clocks_configuration.blackwell_control = Some(blackwell);
+        let serialized = serde_json::to_string(&gpu).unwrap();
+        let restored: GpuConfig = serde_json::from_str(&serialized).unwrap();
+
+        assert_eq!(restored, gpu);
+        assert!(!serialized.contains("msvdd_offset_uv"));
     }
 }

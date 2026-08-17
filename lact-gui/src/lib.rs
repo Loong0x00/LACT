@@ -101,3 +101,21 @@ pub fn run(args: GuiArgs) -> anyhow::Result<()> {
         .run_async::<AppModel>(args);
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Localizations;
+    use i18n_embed::fluent::fluent_language_loader;
+    use lact_schema::i18n;
+
+    #[test]
+    fn simplified_chinese_localization_loads() {
+        let loader = i18n::loader(
+            fluent_language_loader!(),
+            &Localizations,
+            Some(vec!["zh-Hans".parse().unwrap()]),
+        );
+
+        assert_eq!(loader.get("msvdd-vf-contract-quarantined"), "只读隔离");
+    }
+}

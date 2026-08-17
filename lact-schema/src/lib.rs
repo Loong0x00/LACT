@@ -505,8 +505,158 @@ pub struct NvidiaClocksTable {
     pub vram_clock_range: Option<(u32, u32)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gpu_vf_curve: Vec<NvidiaVfPoint>,
+    /// Freshly read multi-domain V/F state. This is intentionally separate
+    /// from `gpu_vf_curve`, whose ABI and configuration path are the public
+    /// NvAPI ClockClient GPC controls.
+    #[serde(default)]
+    pub multi_domain_vf: Option<Box<NvidiaMultiDomainVfInfo>>,
     #[serde(default)]
     pub voltage_boost: Option<NvidiaVoltageBoost>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum NvidiaClockDomain {
+    Gpc,
+    Xbar,
+    Sys,
+    Nvd,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NvidiaPrivateApiState {
+    Verified,
+    ReadOnlyQuarantined,
+    #[default]
+    Unsupported,
+}
+
+#[skip_serializing_none]
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct NvidiaPrivateApiContract {
+    pub state: NvidiaPrivateApiState,
+    pub reason: Option<String>,
+    pub driver_version: Option<String>,
+    pub vbios_version: Option<String>,
+    pub vbios_rom_sha256: Option<String>,
+    pub nvidia_api_sha256: Option<String>,
+    pub gsp_firmware_sha256: Option<String>,
+    /// Hash of the freshly selected propagation topology and the active
+    /// GPC-to-XBAR relation identity. Control values such as the ratio itself
+    /// are deliberately excluded.
+    pub propagation_topology_fingerprint: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct NvidiaMultiDomainVfInfo {
+    pub contract: NvidiaPrivateApiContract,
+    /// Wall-clock timestamp taken after the fresh INFO/STATUS/CONTROL reads.
+    pub read_timestamp_ms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub domains: Vec<NvidiaVfDomain>,
+    /// Fresh aggregate voltage-rail targets returned by VOLT_RAILS STATUS.
+    /// These are arbitration outputs, not physical voltage-sense readings.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub voltage_rails: Vec<NvidiaVoltageRailStatus>,
+    /// A rail-status failure does not invalidate the independently read clock
+    /// domains, but it must remain visible instead of being replaced by zeros.
+    pub voltage_rail_status_error: Option<String>,
+    pub gpc_to_xbar_propagation: Option<NvidiaGpcXbarPropagation>,
+}
+
+#[skip_serializing_none]
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct NvidiaVoltageRailStatus {
+    pub rail: u8,
+    pub rail_type: u32,
+    pub current_default_uv: u32,
+    pub current_target_uv: u32,
+    /// `None` means the driver returned zero for the public sensed field.
+    pub sensed_uv: Option<u32>,
+    pub reliability_limit_uv: u32,
+    pub alternate_reliability_limit_uv: u32,
+    pub overvoltage_limit_uv: u32,
+    pub maximum_limit_uv: u32,
+    pub vmin_limit_uv: u32,
+    pub margin_limit_uv: u32,
+    pub noise_unaware_vmin_uv: u32,
+}
+
+#[skip_serializing_none]
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct NvidiaGpcXbarPropagation {
+    pub topology_index: u8,
+    pub topology_id: u8,
+    /// `None` means firmware auto-selection (`0xff` in the private object).
+    pub override_topology_id: Option<u8>,
+    pub topology_relation_mask: u32,
+    pub relation_index: u16,
+    pub relation_type: u8,
+    pub bidirectional: bool,
+    pub ratio_u16_16: u32,
+    /// Exact-contract experimental envelope, not a vendor safe range.
+    pub validated_min_ratio_u16_16: Option<u32>,
+    pub validated_max_ratio_u16_16: Option<u32>,
+    /// SET/readback alone is insufficient; normal apply requires a workload
+    /// that demonstrated a discriminating physical XBAR response.
+    pub physical_adoption_validated: bool,
+}
+
+#[skip_serializing_none]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct NvidiaVfDomain {
+    pub domain: NvidiaClockDomain,
+    /// Fresh domain-offset bounds returned by CLK_DOMAINS INFO. These are
+    /// user-control bounds and intentionally do not include the factory
+    /// clock offset.
+    pub clock_offset_min_khz: Option<i32>,
+    pub clock_offset_max_khz: Option<i32>,
+    /// Factory/VBIOS contribution returned independently by CLK_DOMAINS INFO.
+    pub factory_clock_offset_khz: Option<i32>,
+    /// The domain-wide clock offset currently returned by CLK_DOMAINS.
+    pub clock_offset_khz: Option<i32>,
+    /// Fresh hardware-counter measurement from CLK_MEASURE_FREQ. This is
+    /// distinct from both the requested offset and the V/F curve candidate.
+    pub measured_clock_khz: Option<u32>,
+    /// The voltage rail index used by this domain in CLK_DOMAINS.
+    pub voltage_rail: Option<u8>,
+    /// The per-domain rail offset currently returned by CLK_DOMAINS.
+    pub voltage_offset_uv: Option<i32>,
+    /// Advertised rail-offset bounds. The current validated R610.57.04 INFO
+    /// layout does not expose these, so they remain unavailable instead of
+    /// being replaced with guessed UI limits.
+    pub voltage_offset_min_uv: Option<i32>,
+    pub voltage_offset_max_uv: Option<i32>,
+    /// Small experimental envelope adopted and restored on this exact private
+    /// ABI contract. This is deliberately separate from vendor-advertised
+    /// bounds and must be invalidated when the contract identity changes.
+    pub voltage_offset_validated_min_uv: Option<i32>,
+    pub voltage_offset_validated_max_uv: Option<i32>,
+    /// Per-point frequency-offset envelope adopted and restored on the exact
+    /// private ABI contract. This is not the domain-wide INFO range.
+    pub point_offset_validated_min_khz: Option<i32>,
+    pub point_offset_validated_max_khz: Option<i32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub points: Vec<NvidiaDomainVfPoint>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NvidiaDomainVfPoint {
+    /// Index within this domain's native point bank.
+    pub index: u16,
+    /// Index in the private flat CLK_VF_POINTS array. Never use this for chart
+    /// ordering; it only identifies a future write target.
+    pub flat_index: u16,
+    /// Deeper source frequency from the STATUS 16.16 MHz field, converted to
+    /// kHz. This precedes the runtime total offset and grid materialization.
+    pub source_base_freq_khz: u32,
+    pub effective_freq_khz: u32,
+    pub effective_voltage_uv: u32,
+    pub source_voltage_uv: u32,
+    pub total_freq_offset_khz: i32,
+    pub total_voltage_offset_uv: i32,
+    pub control_freq_offset_khz: i32,
 }
 
 /// Nvidia core voltage boost, in percent
