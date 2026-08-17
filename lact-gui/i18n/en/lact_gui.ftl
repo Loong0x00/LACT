@@ -198,7 +198,6 @@ msvdd-vf-xbar-domain-offset = XBAR frequency offset
 msvdd-vf-sys-domain-offset = SYS frequency offset
 msvdd-vf-msvdd-composite = Composite MSVDD offset
 msvdd-vf-msvdd-range-unavailable = Composite MSVDD is read back, but this exact driver/VBIOS/topology contract has no adopted experimental envelope. The slider remains disabled; absolute rail target limits are not reused as offset limits.
-msvdd-vf-selected-point = Selected native point
 msvdd-vf-point-offset = Point frequency offset
 msvdd-vf-point-range-unavailable = XBAR/SYS point CONTROL envelope: -1000..+1000 MHz on the exact tested contract; this is not a stability range, and low-frequency points get a fresh per-point lower bound. NVD remains preview-only.
 msvdd-vf-legend-source-base = source base
