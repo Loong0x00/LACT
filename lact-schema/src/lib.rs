@@ -562,7 +562,26 @@ pub struct NvidiaMultiDomainVfInfo {
     /// A rail-status failure does not invalidate the independently read clock
     /// domains, but it must remain visible instead of being replaced by zeros.
     pub voltage_rail_status_error: Option<String>,
+    /// Failure of the independent private frequency-domain STATUS query.
+    /// Curves and direct clock measurements remain useful when this is
+    /// unavailable, so the error is reported without replacing values by zero.
+    pub frequency_domain_status_error: Option<String>,
     pub gpc_to_xbar_propagation: Option<NvidiaGpcXbarPropagation>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NvidiaFrequencyDomainStatus {
+    /// Raw API-domain identity submitted to frequency-domain group STATUS.
+    pub api_domain: u32,
+    pub flags: u32,
+    /// Literal `actualFreq` and `targetFreq` fields returned by the private RM
+    /// frequency-domain STATUS record. Same-generation MODS diagnostics use
+    /// those names, but neither field is a direct physical counter. In
+    /// particular, `actualFreq` can lag `CLK_MEASURE_FREQ` substantially during
+    /// idle gating. These are not the simultaneous candidate set or winner.
+    pub actual_khz: u32,
+    pub target_khz: u32,
+    pub clock_source: u32,
 }
 
 #[skip_serializing_none]
@@ -612,6 +631,10 @@ pub struct NvidiaVfDomain {
     /// clock offset.
     pub clock_offset_min_khz: Option<i32>,
     pub clock_offset_max_khz: Option<i32>,
+    /// Exact-contract experimental envelope, when narrower than the driver's
+    /// advertised user-control range. This is not a vendor safe range.
+    pub clock_offset_validated_min_khz: Option<i32>,
+    pub clock_offset_validated_max_khz: Option<i32>,
     /// Factory/VBIOS contribution returned independently by CLK_DOMAINS INFO.
     pub factory_clock_offset_khz: Option<i32>,
     /// The domain-wide clock offset currently returned by CLK_DOMAINS.
@@ -619,6 +642,10 @@ pub struct NvidiaVfDomain {
     /// Fresh hardware-counter measurement from CLK_MEASURE_FREQ. This is
     /// distinct from both the requested offset and the V/F curve candidate.
     pub measured_clock_khz: Option<u32>,
+    /// Fresh private RM frequency-domain STATUS record. Its literal
+    /// `actualFreq`/`targetFreq` fields are distinct from the direct hardware
+    /// counter and from the requested V/F curve.
+    pub frequency_status: Option<NvidiaFrequencyDomainStatus>,
     /// The voltage rail index used by this domain in CLK_DOMAINS.
     pub voltage_rail: Option<u8>,
     /// The per-domain rail offset currently returned by CLK_DOMAINS.

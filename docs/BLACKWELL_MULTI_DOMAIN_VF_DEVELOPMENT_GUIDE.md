@@ -1,5 +1,11 @@
 # Blackwell 多域 V/F 与 MSVDD 控制开发指导表
 
+> [!CAUTION]
+> 这个替代实现及其大部分文档由 OpenAI Codex 在 Loong0x00 指导下生成，
+> 并在实机上编译、回读和测试。它尚未经 LACT 维护者审查或认可，必须作为
+> 绑定精确硬件/驱动/固件契约的实验性研究代码对待。英文发布边界见
+> [BLACKWELL_MULTI_DOMAIN_VF_EXPERIMENT.md](BLACKWELL_MULTI_DOMAIN_VF_EXPERIMENT.md)。
+
 - 状态：设计基线，尚未授权为稳定硬件控制接口
 - 目标平台：GB202，当前已验证环境为 NVIDIA R610.57.04 / VBIOS 98.02.2E.80.50
 - 主要范围：XBAR、SYS、NVD 三个 MSVDD 频率域，MSVDD 电压控制，以及 GPC → XBAR 传播关系
@@ -36,7 +42,7 @@
 | MSVDD 复合滑块 | GUI command，非独立配置字段 | 同时编辑 XBAR/SYS/NVD 的 rail-1 offset | 一个 UI 动作，不是已确认的 native global-rail 字段 | 否 |
 | 本地组合请求 | `local_request_freq_khz[127]` | GUI/daemon 派生 | 基线、整体 offset 与逐点 offset 的组合 | 否 |
 | 传播目标 | `propagated_target_khz` | propagation topology/status | GPC 关系产生的 XBAR 候选目标 | 仅快照 |
-| 有效曲线 | `effective_freq_khz[127]` | domain/VF STATUS | 固件量化、约束、传播和仲裁后的结果 | 仅快照 |
+| STATUS 曲线 | `effective_freq_khz[127]` | domain/VF STATUS | 该 STATUS 记录返回的频率/电压曲线；不等于当前物理时钟，也不单独证明所有传播/仲裁层的语义 | 仅快照 |
 | 物理频率 | `measured_clock_khz` | 独立硬件测频接口 | 当前工作负载下实际采用的时钟 | 遥测历史 |
 
 组合公式只用于显示请求，不得冒充最终硬件状态：
@@ -69,7 +75,7 @@ frequency_candidate[d] = local_request_curve[d](V_MSVDD_target)
 effective_frequency[d] = firmware_arbitrate(frequency_candidate[d], other_limits[d])
 ```
 
-因此复合 MSVDD offset 是三根曲线的共同横向移动，不是第四根曲线，也不是“从三个频率中只选一个”。aggregate target 只能说明共享 rail 当前赢家的结果，不能单独说明是哪个域提出了该需求。
+因此三个原生 MSVDD mapping offset 分别横向移动各自的曲线；“联动设置”只是一次把三个原生值改成同一个值的便利操作，不是第四根曲线，也不是“从三个频率中只选一个”。aggregate target 只能说明共享 rail 当前赢家的结果，不能单独说明是哪个域提出了该需求。
 
 ## 3. 已确认的实现事实
 
@@ -336,11 +342,11 @@ profile loaded
 - [x] 单点拖动时，`domain_offset` 不变。
 - [x] 切换曲线可见性不生成配置变化。
 - [x] 切换当前编辑域不生成配置变化。
-- [ ] composed request 计算覆盖正负 offset、边界值和频率网格量化。
+- [x] composed request 计算覆盖正负 offset、边界值和频率网格量化。
 - [x] `Unavailable` 不会序列化成数值 `0`。
 - [x] U16.16 ratio 往返转换逐 raw bit 一致。
 - [x] 三个 per-domain MSVDD offset 相等时显示共同值，不同时显示 `Mixed`。
-- [ ] MSVDD 复合 command 只生成一次完整 control-block write，不生成三个独立 setter。
+- [x] MSVDD 联动或独立三域 command 都只生成一次完整 control-block write，不生成三个独立 setter。
 - [x] 三域 voltage grid 不同的 fixture 仍按 voltage 绘图；native index 保留在 schema 中供未来写入事务使用。
 - [x] 驱动版本或 VBIOS SHA 不匹配时，旧配置不会静默采用为当前草稿。
 - [x] 契约字段无法读取时进入只读隔离，不执行猜测写入。
@@ -388,7 +394,7 @@ profile loaded
 - [x] request 与 effective 不一致时不隐藏差异。
 - [x] ratio 的影响与 XBAR 本地曲线分开显示。
 - [x] MSVDD 简单滑块明确标为 composite；三个 native 值不一致时显示 `Mixed`。
-- [ ] NVD consumer 未确认时不会显示“已生效”。
+- [x] NVD consumer 未确认时不会显示“已生效”；域频率仅在显式实验开关下开放 `±15 MHz`，逐点 SET 因新鲜回读不采用而禁用。
 - [x] BIOS 或驱动不兼容时仍可只读展示，所有危险 setter 被禁用并说明原因。
 - [x] 更新驱动或 VBIOS 后，旧 profile 不会成为当前草稿；未来 setter 仍须增加显式 rebind 流程后才能放行。
 - [x] XBAR/SYS 恢复操作使用 apply 前完整 `0x83c` 快照，不使用猜测的零值/default；其余尚未放行的 setter 仍须各自满足此条件。
@@ -409,13 +415,18 @@ profile loaded
 
 - Phase 1：已实现 INFO-driven 四域只读采集、source/effective/control/total-offset 分层、快照时间，以及 driver/VBIOS ROM/lib/GSP 指纹状态机。CLK_DOMAINS INFO 的每域用户频率范围和 Factory/VBIOS offset 均来自新鲜 GET，GPC/XBAR/SYS/NVD 当前物理频率由 `CLK_MEASURE_FREQ` 独立读取；NVVDD/MSVDD aggregate request/target、公开 sensed 字段及 target limits 由完整 library-hash 约束的 `VOLT_RAILS STATUS` wrapper 新鲜读取。target limits 是 rail target 的可靠性/最大/VMIN 限制，不是 per-domain rail-offset 范围；当前 ABI 仍未导出厂商 per-domain rail-offset 范围。活动 propagation topology、GPC→XBAR first-hop relation 和 U16.16 runtime ratio 同样来自新鲜 INFO/STATUS/CONTROL，并以不含 ratio 控制值的 topology fingerprint 加入配置契约。驱动 ABI 变化时不调用私有 RM 方法；仅 VBIOS 变化时允许重新发现只读 topology，但保持 `quarantined`。
 - Phase 2：已实现独立 MSVDD 窗口，XBAR/SYS/NVD effective 实线与 source-base 淡虚线可独立隐藏，旁边显示 domain、point、rail 和 runtime-total offset；不把 total 冒充纯 VBIOS offset。
-- Phase 3：已实现相对配置 schema、三域 composite MSVDD 值、精确契约匹配、XBAR/SYS/NVD 本地域 offset 和逐点草稿、当前编辑域的 composed-request 虚线，以及独立的 GPC→XBAR U16.16 ratio 草稿。XBAR/SYS 的全域 offset 使用两个相互独立的常驻滑块与数字输入；ratio 使用共享 adjustment 的滑块、精确数字输入和 raw hex 显示，并以单独的 GPC→XBAR 传递图对比运行时/草稿候选和当前物理测频点。ratio 不烘焙进 XBAR 曲线；NVD 草稿需显式启用；MSVDD 滑块只接受绑定当前完整契约的独立实测包络，不用 aggregate target limits 猜范围。新鲜 effective readback 不覆盖未提交草稿；驱动、VBIOS 或 topology fingerprint 改变则立即丢弃活动草稿采用资格。草稿可随配置序列化。
+- Phase 3：已实现相对配置 schema、三域 MSVDD 原生值与联动快捷值、精确契约匹配、XBAR/SYS/NVD 本地域 offset 和逐点草稿、当前编辑域的 composed-request 虚线，以及独立的 GPC→XBAR U16.16 ratio 草稿。XBAR/SYS 的全域 offset 使用相互独立的常驻滑块与数字输入；NVD 域频率仅在显式实验开关下开放实测 `±15 MHz` 包络。ratio 使用共享 adjustment 的滑块、精确数字输入和 raw hex 显示，并以单独的 GPC→XBAR 传递图对比运行时/草稿候选和当前物理测频点。ratio 不烘焙进 XBAR 曲线；MSVDD 提供 XBAR/SYS/NVD 三个独立映射滑块，联动项只是一次性把三者设成相同值；所有 MSVDD 控件只接受绑定当前完整契约的独立实测包络，不用 aggregate target limits 猜范围。新鲜 effective readback 不覆盖未提交草稿；驱动、VBIOS 或 topology fingerprint 改变则立即丢弃活动草稿采用资格。草稿可随配置序列化。
 - Phase 4：已实现仅限 XBAR/SYS 域频率偏移的守护进程写入事务：每次由 fresh INFO 校验范围，完整保存 `0x83c` preimage，只改目标域 offset 字节，SET 后要求完整 control block 精确回读，失败时立即恢复完整 preimage。配置回滚会先恢复原块再应用旧请求。驱动、VBIOS、库、GSP 或 topology fingerprint 任一不匹配时跳过该实验控制而不阻塞无关 LACT 配置。2026-08-17 使用本分支二进制在 L2/PTX 校验负载下完成多轮 `+15 MHz` 单变量事务：XBAR/SYS 的 127/127 STATUS 点均精确增加 `15 MHz`，独立物理测频在首轮分别增加 `13.610 MHz` 和 `13.720 MHz`；负载覆盖 170/170 SM、0 错误。加入 rail 遥测后的复测还确认两域 baseline/applied/restored 的 aggregate MSVDD target 均为 `995 mV`，即该小幅频率请求没有改变当时的 rail winner。每次恢复以及最终 `0x83c` 控制块均与 preimage 逐字节相同，恢复后四域 offset 均为 `0 kHz`，测试窗口无 Xid/GSP/AER。测试不再要求动态 V/F STATUS 在负载期间逐字段回到毫秒前值；恢复硬门槛是完整控制 preimage、域控制和频点控制精确一致。
-- Phase 5：已实现跨 `CLK_DOMAINS` 与 `CLK_VF_POINTS` 的事务编译器：XBAR/SYS domain offset、XBAR/SYS 稀疏 point offset 与 XBAR/SYS/NVD rail-1 offset 分别在完整 `0x83c` domain preimage 和两个完整 127-point V/F preimage 上组合；两个 RM 对象不是伪装成一个原生 SET，而是顺序提交、逐对象完整回读，任一失败即逆序恢复两份 preimage。H-04 最初确认复合 MSVDD `-1/+1 mV` 两端均被三域 127/127 STATUS 点采用并精确恢复。随后在同一精确契约上把复合端点扩大到 `-50/+50 mV`：两端仍被 XBAR/SYS/NVD 三个 control slot 和各自 127/127 STATUS 点精确采用，最终完整 `0x83c` preimage SHA 恢复一致，GPC/NVVDD 不变，内核无 Xid/GSP/AER；空载 aggregate target 保持 `880 mV`，所以该结果证明 control/STATUS adoption 和恢复，不证明负载稳定性或物理 rail 已移动。H-05/H-06 确认 XBAR/SYS 点 0 的 `-15/+15 MHz` 两端只改变目标点，邻点、其他 bank 和 domain control 不变，两份最终 preimage SHA 均等于 original。最终在 8 秒 L2 负载下完成 H-08/H-09 组合：XBAR/SYS domain 各 `+15 MHz`、XBAR 点 0 `+15 MHz`、SYS 点 0 `-15 MHz`、三域 MSVDD `+1 mV` 同时采用；目标点分别得到 domain+point 的 `+30/0 MHz` 合成结果，其余 XBAR/SYS 点为 `+15 MHz`，三域全部点横移 `+1 mV`，GPC 不变。负载 1243 轮覆盖 170/170 SM、0 错误，aggregate target 保持 `995 mV`，domain/VF 两份 final preimage 都逐字节等于 original，内核告警为 0。厂商 point/MSVDD 范围仍为 Unknown；`-50..+50 mV` 只是当前完整契约通过采用/恢复的 MSVDD 实验包络，不能外推成厂商安全范围。NVD point/frequency 仍不进入 private SET。
+- Phase 5：已实现跨 `CLK_DOMAINS` 与 `CLK_VF_POINTS` 的事务编译器：XBAR/SYS/NVD domain offset、XBAR/SYS 稀疏 point offset 与 XBAR/SYS/NVD rail-1 offset 分别在完整 `0x83c` domain preimage 和两个完整 127-point V/F preimage 上组合；两个 RM 对象不是伪装成一个原生 SET，而是顺序提交、逐对象完整回读，任一失败即逆序恢复两份 preimage。H-04 最初确认联动 MSVDD `-1/+1 mV` 两端均被三域 127/127 STATUS 点采用并精确恢复。随后在同一精确契约上把联动端点扩大到 `-50/+50 mV`：两端仍被 XBAR/SYS/NVD 三个 control slot 和各自 127/127 STATUS 点精确采用，最终完整 `0x83c` preimage SHA 恢复一致，GPC/NVVDD 不变，内核无 Xid/GSP/AER；空载 aggregate target 保持 `880 mV`，所以该结果证明 control/STATUS adoption 和恢复，不证明负载稳定性或物理 rail 已移动。单域 `+5 mV` 已进一步通过正式生产事务编译器逐域采用和恢复，确认三个原生 mapping 可独立组合；完整 final/original control SHA 一致。H-05/H-06 确认 XBAR/SYS 点 0 的 `-15/+15 MHz` 两端只改变目标点，邻点、其他 bank 和 domain control 不变，两份最终 preimage SHA 均等于 original。最终在 8 秒 L2 负载下完成 H-08/H-09 组合：XBAR/SYS domain 各 `+15 MHz`、XBAR 点 0 `+15 MHz`、SYS 点 0 `-15 MHz`、三域 MSVDD `+1 mV` 同时采用；目标点分别得到 domain+point 的 `+30/0 MHz` 合成结果，其余 XBAR/SYS 点为 `+15 MHz`，三域全部点横移 `+1 mV`，GPC 不变。负载 1243 轮覆盖 170/170 SM、0 错误，aggregate target 保持 `995 mV`，domain/VF 两份 final preimage 都逐字节等于 original，内核告警为 0。厂商 point/MSVDD 范围仍为 Unknown；`-50..+50 mV` 只是当前完整契约通过采用/恢复的 MSVDD 实验包络，不能外推成厂商安全范围。
 - Phase 6：已实现 relation CONTROL 的完整 preimage、活动 relation 单字段编译、SET/readback 和逆序跨对象恢复，并在 L2 负载下测试 `0xe620`、`0xe560`、`0xe760` 与 `0xf333≈0.95`。所有 control 均精确采用并恢复，domain/VF 对象不变，四轮负载均覆盖 170/170 SM、0 错误、无内核告警；但小端点的 XBAR 均值变化约 `-1.8/-1.6 MHz`，0.95 也仅约 `+0.86 MHz`，不足以排除负载抖动或证明当前工况的物理传播约束获胜。因此 `physical_adoption_validated=false` 仍如实保留，默认 GUI 不可编辑；用户必须在精确 driver/VBIOS/ROM/lib/GSP/topology 契约下显式启用 `allow_unverified_propagation_control`，且只能在已测试的 `0xe560..0xf333` 包络内写入。该 opt-in 只承认 relation CONTROL adoption/readback/restore，不宣称传播约束在当前工况获胜，也不会改写 XBAR V/F 曲线。任何契约变化都会使配置失配并阻止自动应用。
 - Point CONTROL 范围复核：Phase 5 的 `-15..+15 MHz` 是当时已探测端点，不是能力上限。2026-08-17 对 XBAR/SYS 原生点 96 逐一事务测试 `±30/60/120/240/480/1000 MHz`，两域所有请求都在目标 CONTROL 字段精确回读，非目标 CONTROL 不变，24 次逐笔恢复与最终 V/F/domain preimage 全部逐字节一致，窗口内无 Xid/GSP/AER。当前精确契约据此采用至少 `-1000..+1000 MHz` 的 CONTROL 包络，但这不是稳定范围。STATUS 同时证明频点不是独立线性点：抬高目标会向右压平；当目标相对前点过陡时会向左传播，使已观察到的相邻上升不超过 `390 MHz`。降低目标的 CONTROL 虽精确采用，effective 值仍会受前点单调下界限制。GUI 因此分别显示可拖动的 raw CONTROL 虚线和基于该观察的 constraint preview 实线；后端和 GUI 还按 fresh source/total/domain 状态逐点收紧负向下界，拒绝生成负的 raw frequency。最终权威仍是 Apply 后的新鲜回读。
-- Phase 7：NVD point/frequency setter 尚未放行；消费者与 correctness 指标仍未知。
+- Phase 7：NVD 域频率 `+15 MHz` 已通过正式事务 SET、127/127 STATUS 位移、完整 preimage 恢复和无内核告警验证，因此只在显式实验开关下开放绝对 `-15..+15 MHz` 小包络；空闲物理测频受门控波动，仍不宣称消费者/正确性指标已经闭合。NVD point 96 的 `-15/+15 MHz` 两向探测均出现“瞬时 SET/CONTROL 校验通过、下一次新鲜 CONTROL/STATUS 回到 0、effective/total 不动”，所以生产编译器和 GUI 继续禁用 NVD 逐点写入。
 - MSVDD/XBAR A-B-A 物理复核：使用持续 25 秒的 L2 校验负载，在负载内部各采样 3 秒 A1/B/A2。复合 `+20 mV` 单独使用时，相对 A1/A2 均值，GPC `+0.04%`，XBAR/SYS/NVD 分别 `-1.78/-1.94/-2.31%`；复合 `-20 mV` 时 GPC `-0.01%`，XBAR/SYS/NVD 分别 `+0.13/+0.24/+0.49%`，显示负向收益受量化/仲裁截断，并非正向结果的线性镜像。在旧数据候选 `XBAR +450 MHz / MSVDD +20 mV` 下，当前复合路径把物理 XBAR 从 A 均值 `2412.434 MHz` 提到 `2820.043 MHz`（`+407.608 MHz/+16.90%`），GPC 仅 `-0.05%`，但 SYS/NVD 分别下降 `1.93/2.01%`；旧单 XBAR-domain 电压槽的游戏 A-B-A 中 SYS 基本不变，因此该差异是复合三域 slider 必须向用户暴露的语义，而不能伪装成只给 XBAR 加稳定余量。三次 25 秒负载均覆盖 170/170 SM、0 错误，domain/VF final preimage 与 original 逐字节一致，窗口内无 Xid/GSP/AER。该结果是短时物理采用与正确性证据，不是长期稳定资格。
+- Phase 9 同步隐藏态采样与正式 UI 闭环：A1/B/A2 的每条 telemetry 现在同步包含四域物理测频、aggregate MSVDD target、voltage PMUMON、type-9 VF relation 13..17、已知 PERF limit `0x41/42/43/46/48/4d/e9/ea`、PERF-CF controller-min `0xd0/d1/d2`、官方 `0x20801037` programmed GPC/DRAM/NVD/active-GPC PMUMON，以及 `0x20809062` 的四域 `actual/target/clock_source/flags`；完整格式为 79 列。`0x9062` 的 20-byte record 布局由当前 runtime 与同代 MODS 的 `clkDomain/actualFreq/targetFreq/clkSource/flags` 精确日志交叉确认。该查询现已从测试采样器提升为正式 schema/daemon 路径；MSVDD 图在 fresh aggregate target 的横坐标上分别画 RM `targetFreq`、RM `actualFreq` 和独立 `CLK_MEASURE_FREQ`，并在文本中明确三次读取非原子、空闲门控/采样延迟可能产生差异。L2 下 physical/actual/target 约为 GPC `3190/3187/3195`、XBAR `2414/2414/2427`、SYS `2402/2398/2407`、NVD `2276/2286/2299 MHz`，纯 NVENC target 则为 `2580/2317/2302/2197 MHz`。这证明四域的两个 workload-conditioned RM STATUS 字段可见，但不将任一字段重命名为物理频率或最终 grant。它仍不是 simultaneous candidate set 或 binding client ID；当前四域 `clock_source/flags=0` 也不能改名为 winner。voltage PMUMON 仍只提供 aggregate rail 通道，不是十个 voltage-request slot 的 dump。完整 PERF-limit inventory 已排除漏猜 SYS ID，`d2` 也被 VRAM/video 对照证明只是 state-dependent NVD controller-min endpoint。relation、PERF endpoint、domain target 三层在求解器中保持独立语义。
+- Phase 9 负载只读判别：4 秒 L2 内 GPC 实频均值 `3192.617 MHz`，已知 `0x43` candidate 为 `3195 MHz`；XBAR 已知较低 candidate `0xea=2722 MHz`，物理 XBAR 却只有 `2417.612 MHz`，证明 candidate 最小值仍不是 final grant，后续 V/F/传播/shared-rail 或未观测约束继续生效。同一 355 ms bracket 中 relation 和八条 PERF limit 不变，aggregate MSVDD target 却从 `1000` 降到 `995 mV`，所以 voltage request winner 仍是独立缺失态，不能由这些 clock candidates 反推。
+- Phase 9 单域 MSVDD 因果判别：在同一 25 秒 L2 正确性负载内，测试专用入口依次只把 XBAR、SYS、NVD 各自 rail-1 offset 从 `0` 改为 `+5 mV`，每组均为 1.2 秒 A1/B/A2，并对完整 domain CONTROL 做 SET 后全块回读及恢复后逐字节比对。B 相位只有被改域的 `0x9062 targetFreq` 原始字段下降一档并在 A2 恢复：XBAR `2422→2415→2422 MHz`、SYS `2407→2400→2407 MHz`、NVD `2295→2287→2295 MHz`；其他域的同一字段不动。这直接证明三个 offset 是在一条物理 MSVDD 上分别平移三套域映射，不能在数据模型中合并成“XBAR 电压”；这个 A/B 本身不把 `targetFreq` 重命名为物理时钟或 winner。aggregate MSVDD 大部分保持 `995 mV`；XBAR/NVD B 的四行 `1000 mV` 跳变也在 13 秒无 SET 对照中原样出现（4/105），因此不是 winner 证据。当前生产 UI 仍采用明确标注的复合三域 offset；若未来暴露独立高级控制，必须说明共享 rail、各域 target 反向移动及 winner 未观测。回执：`/home/user/rt_5090_project/single_domain_msvdd_aba_root_20260817.Wo2MGs/RESULTS.md`。
+- Phase 9 voltage winner 可观测性闭合：当前 R610 descriptor 中存在的 `b201/b202/b205/b207/b209/b210/b211/b212/b213/b214/b216/b217/b218` 全部按当前精确 payload size 做了只读查询；返回面覆盖两轨 aggregate、四个 voltage device、公开 policy/controller 与 PMU/CLVC telemetry，但没有 `active/deferred` 10-bit mask、`10×16` request record 或 winner ID。`b214` 中看似 11 槽的记录经 handler `0x017d91e8→0x018151d8` 和字段形状证明为 raw code/µV/valid telemetry 三元组，不是 request client。两个内部状态可交换 client 1/client 3 的赢家而保持同一 `880 mV` aggregate 与相同量化 target；该反例已成为求解器测试。因此 retail GET 输出到 winner ID 的逆问题在信息论上不可辨识，发布界面不得声称显示赢家；继续恢复它需要新的 slot dump/instrumentation，而不是更多 aggregate 采样。
+- CLK client V/F 负对照：`0x2080902b` 的 127 点 GPC STATUS 是主 `0x20809022` effective 曲线的分层视图，不是另一组 winner。125 个非 sentinel 点的 `freq0` 与主 effective 逐点相等；127/127 个 `freq1` 都等于主 source-base `+45 MHz`，两组电压也 127/127 相等。它独立确认当前 VBIOS/firmware `+45 MHz` 层，并暴露 client CONTROL offset 与网格余量，但没有多 candidate、binding client 或 final physical grant，因而不重复塞进约 100 ms telemetry 热循环。
 
 默认忽略的 `live_multi_domain_read_smoke` 会在目标机执行 INFO/STATUS/CONTROL 只读路径并打印每域的动态首末点；`live_blackwell_voltage_rail_status` 独立验证 pinned wrapper 的两个 rail record；二者都不包含 SET。所有 live SET test 都需要各自的显式环境变量和既有回执目录双门控，普通测试命令不会触发 private SET。Phase 4 真机回执位于 `/home/user/rt_5090_project/lact_phase4_h01_h02_loaded_20260817.zZDIwe/RESULTS.md`；Phase 5 H-04 回执位于 `/home/user/rt_5090_project/lact_phase5_h04_20260817.jFv6mI/RESULTS.md`，domain/MSVDD 组合回执位于 `/home/user/rt_5090_project/lact_phase5_combined_loaded_20260817.I5w72y/RESULTS.md`，逐点端点回执位于 `/home/user/rt_5090_project/lact_phase5_vf_points_20260817.Rf69sW/RESULTS.md`，完整 point/domain/MSVDD 组合回执位于 `/home/user/rt_5090_project/lact_phase5_full_combined_loaded_20260817.nQVdDk/RESULTS.md`。
 
@@ -426,7 +437,15 @@ XBAR/SYS point CONTROL 范围复核与约束传播回执位于 `/home/user/rt_50
 
 复合 MSVDD `-50/+50 mV` 采用/恢复回执位于 `/home/user/rt_5090_project/lact_phase8_msvdd50_20260817.D1wI6X/RESULTS.md`。
 
+生产事务编译器的 XBAR/SYS/NVD 单域 `+5 mV` 采用/恢复回执位于 `/home/user/rt_5090_project/lact_independent_msvdd_production_20260817.BHKv9b/`；original/final domain CONTROL SHA 均为 `2caf4cd0ab7bcf18400926dbf37d787f3a0d3cda95db32c7865eeb05a7ea9b0b`。NVD 域频率 `+15 MHz` 成功与 NVD point 96 `±15 MHz` 新鲜回读不采用的判别回执位于 `/home/user/rt_5090_project/lact_nvd_controls_20260817.iZlKUI/`。
+
 持续 L2 下的复合 `+20/-20 mV` 以及 `XBAR +450 MHz / 复合 MSVDD +20 mV` A-B-A 回执分别位于 `/home/user/rt_5090_project/lact_phase9c_msvdd20_only_aba_20260817.qEDzsU/RESULTS.md`、`/home/user/rt_5090_project/lact_phase9d_msvdd_minus20_only_aba_20260817.TMlqY0/RESULTS.md` 和 `/home/user/rt_5090_project/lact_phase9b_msvdd20_xbar450_aba_20260817.b5OoCx/RESULTS.md`。
+
+Phase 9 的 relation/PERF 同步只读负载判别回执位于 `/home/user/rt_5090_project/phase9_private_status_read_probe_20260817.Ve5wxm/RESULTS.md`；voltage PMUMON 静态路径、paired rail readback 与只读负载回执位于 `/home/user/rt_5090_project/phase9_voltage_pmumon_probe_20260817.YSxUzm/RESULTS.md`。
+
+完整 PERF-limit `0x00..0xff` runtime/static inventory、batch/持久 session 判别与 55 列同步采样回执位于 `/home/user/rt_5090_project/phase9_perf_limit_inventory_20260817.Rg1EsO/RESULTS.md`。
+
+官方 programmed-NVD、四域 actual/target/source/flags 与 idle/L2/compute/VRAM/NVDEC/NVENC/transcode 的 79 列只读矩阵位于 `/home/user/rt_5090_project/nvd_sys_workload_matrix_20260817.nyD453/RESULTS.md`。
 
 ## 12. 当前禁止的捷径
 

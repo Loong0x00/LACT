@@ -18,7 +18,7 @@ use lact_schema::{
 };
 use plotters::{
     chart::{ChartBuilder, SeriesLabelPosition},
-    prelude::{Circle, EmptyElement, IntoDrawingArea as _, Rectangle, Text},
+    prelude::{Circle, Cross, EmptyElement, IntoDrawingArea as _, Rectangle, Text},
     series::{AreaSeries, DashedLineSeries, LineSeries, PointSeries},
     style::{Color as _, ShapeStyle, TextStyle, text_anchor::Pos},
 };
@@ -71,7 +71,11 @@ impl InputDebouncer {
 struct AdjustmentInputDebouncers {
     xbar_domain: InputDebouncer,
     sys_domain: InputDebouncer,
-    msvdd: InputDebouncer,
+    nvd_domain: InputDebouncer,
+    composite_msvdd: InputDebouncer,
+    xbar_msvdd: InputDebouncer,
+    sys_msvdd: InputDebouncer,
+    nvd_msvdd: InputDebouncer,
     propagation: InputDebouncer,
 }
 
@@ -100,7 +104,11 @@ pub struct MsvddCurveViewer {
     selected_range_end: Rc<Cell<Option<i64>>>,
     xbar_offset_adjustment: Option<gtk::Adjustment>,
     sys_offset_adjustment: Option<gtk::Adjustment>,
+    nvd_offset_adjustment: Option<gtk::Adjustment>,
     msvdd_offset_adjustment: Option<gtk::Adjustment>,
+    xbar_msvdd_offset_adjustment: Option<gtk::Adjustment>,
+    sys_msvdd_offset_adjustment: Option<gtk::Adjustment>,
+    nvd_msvdd_offset_adjustment: Option<gtk::Adjustment>,
     propagation_ratio_adjustment: Option<gtk::Adjustment>,
     adjustment_input_debouncers: AdjustmentInputDebouncers,
     syncing_adjustments: Rc<Cell<bool>>,
@@ -132,7 +140,11 @@ impl Default for MsvddCurveViewer {
             selected_range_end: Rc::new(Cell::new(None)),
             xbar_offset_adjustment: None,
             sys_offset_adjustment: None,
+            nvd_offset_adjustment: None,
             msvdd_offset_adjustment: None,
+            xbar_msvdd_offset_adjustment: None,
+            sys_msvdd_offset_adjustment: None,
+            nvd_msvdd_offset_adjustment: None,
             propagation_ratio_adjustment: None,
             adjustment_input_debouncers: AdjustmentInputDebouncers::default(),
             syncing_adjustments: Rc::new(Cell::new(false)),
@@ -151,6 +163,7 @@ pub enum MsvddCurveViewerMsg {
     EditDomain(NvidiaClockDomain),
     SetDomainOffsetMhz(NvidiaClockDomain, f64),
     SetCompositeMsvddMv(f64),
+    SetDomainMsvddMv(NvidiaClockDomain, f64),
     SetPropagationRatio(f64),
     SetPropagationExperimental(bool),
     SetNvdExperimental(bool),
@@ -544,6 +557,48 @@ impl relm4::Component for MsvddCurveViewer {
                                 gtk::Label {
                                     set_width_chars: 22,
                                     set_xalign: 0.0,
+                                    set_label: &fl!(I18N, "msvdd-vf-nvd-domain-offset"),
+                                },
+                                gtk::Scale {
+                                    set_adjustment: model.nvd_offset_adjustment.as_ref().unwrap(),
+                                    set_orientation: gtk::Orientation::Horizontal,
+                                    set_hexpand: true,
+                                    set_draw_value: false,
+                                    #[watch]
+                                    set_sensitive: model.domain_offset_editable(NvidiaClockDomain::Nvd),
+                                },
+                                gtk::SpinButton {
+                                    set_adjustment: model.nvd_offset_adjustment.as_ref().unwrap(),
+                                    set_digits: 3,
+                                    set_width_chars: 10,
+                                    #[watch]
+                                    set_sensitive: model.domain_offset_editable(NvidiaClockDomain::Nvd),
+                                    connect_value_changed[model, sender] => move |button| {
+                                        if model.syncing_adjustments.get() {
+                                            return;
+                                        }
+                                        let sender = sender.clone();
+                                        let value = button.value();
+                                        model.adjustment_input_debouncers.nvd_domain.schedule(move || {
+                                            sender.input(MsvddCurveViewerMsg::SetDomainOffsetMhz(
+                                                NvidiaClockDomain::Nvd,
+                                                value,
+                                            ));
+                                        });
+                                    },
+                                },
+                                gtk::Label {
+                                    set_label: "MHz",
+                                },
+                            },
+
+                            gtk::Box {
+                                set_orientation: gtk::Orientation::Horizontal,
+                                set_spacing: 8,
+
+                                gtk::Label {
+                                    set_width_chars: 22,
+                                    set_xalign: 0.0,
                                     set_label: &fl!(I18N, "msvdd-vf-msvdd-composite"),
                                 },
                                 gtk::Scale {
@@ -566,8 +621,140 @@ impl relm4::Component for MsvddCurveViewer {
                                         }
                                         let sender = sender.clone();
                                         let value = button.value();
-                                        model.adjustment_input_debouncers.msvdd.schedule(move || {
+                                        model.adjustment_input_debouncers.composite_msvdd.schedule(move || {
                                             sender.input(MsvddCurveViewerMsg::SetCompositeMsvddMv(
+                                                value,
+                                            ));
+                                        });
+                                    },
+                                },
+                                gtk::Label {
+                                    set_label: "mV",
+                                },
+                            },
+
+                            gtk::Label {
+                                set_halign: gtk::Align::Start,
+                                set_wrap: true,
+                                set_label: &fl!(I18N, "msvdd-vf-msvdd-independent-note"),
+                            },
+
+                            gtk::Box {
+                                set_orientation: gtk::Orientation::Horizontal,
+                                set_spacing: 8,
+
+                                gtk::Label {
+                                    set_width_chars: 22,
+                                    set_xalign: 0.0,
+                                    set_label: &fl!(I18N, "msvdd-vf-xbar-msvdd-offset"),
+                                },
+                                gtk::Scale {
+                                    set_adjustment: model.xbar_msvdd_offset_adjustment.as_ref().unwrap(),
+                                    set_orientation: gtk::Orientation::Horizontal,
+                                    set_hexpand: true,
+                                    set_draw_value: false,
+                                    #[watch]
+                                    set_sensitive: model.msvdd_domain_editable(NvidiaClockDomain::Xbar),
+                                },
+                                gtk::SpinButton {
+                                    set_adjustment: model.xbar_msvdd_offset_adjustment.as_ref().unwrap(),
+                                    set_digits: 3,
+                                    set_width_chars: 10,
+                                    #[watch]
+                                    set_sensitive: model.msvdd_domain_editable(NvidiaClockDomain::Xbar),
+                                    connect_value_changed[model, sender] => move |button| {
+                                        if model.syncing_adjustments.get() {
+                                            return;
+                                        }
+                                        let sender = sender.clone();
+                                        let value = button.value();
+                                        model.adjustment_input_debouncers.xbar_msvdd.schedule(move || {
+                                            sender.input(MsvddCurveViewerMsg::SetDomainMsvddMv(
+                                                NvidiaClockDomain::Xbar,
+                                                value,
+                                            ));
+                                        });
+                                    },
+                                },
+                                gtk::Label {
+                                    set_label: "mV",
+                                },
+                            },
+
+                            gtk::Box {
+                                set_orientation: gtk::Orientation::Horizontal,
+                                set_spacing: 8,
+
+                                gtk::Label {
+                                    set_width_chars: 22,
+                                    set_xalign: 0.0,
+                                    set_label: &fl!(I18N, "msvdd-vf-sys-msvdd-offset"),
+                                },
+                                gtk::Scale {
+                                    set_adjustment: model.sys_msvdd_offset_adjustment.as_ref().unwrap(),
+                                    set_orientation: gtk::Orientation::Horizontal,
+                                    set_hexpand: true,
+                                    set_draw_value: false,
+                                    #[watch]
+                                    set_sensitive: model.msvdd_domain_editable(NvidiaClockDomain::Sys),
+                                },
+                                gtk::SpinButton {
+                                    set_adjustment: model.sys_msvdd_offset_adjustment.as_ref().unwrap(),
+                                    set_digits: 3,
+                                    set_width_chars: 10,
+                                    #[watch]
+                                    set_sensitive: model.msvdd_domain_editable(NvidiaClockDomain::Sys),
+                                    connect_value_changed[model, sender] => move |button| {
+                                        if model.syncing_adjustments.get() {
+                                            return;
+                                        }
+                                        let sender = sender.clone();
+                                        let value = button.value();
+                                        model.adjustment_input_debouncers.sys_msvdd.schedule(move || {
+                                            sender.input(MsvddCurveViewerMsg::SetDomainMsvddMv(
+                                                NvidiaClockDomain::Sys,
+                                                value,
+                                            ));
+                                        });
+                                    },
+                                },
+                                gtk::Label {
+                                    set_label: "mV",
+                                },
+                            },
+
+                            gtk::Box {
+                                set_orientation: gtk::Orientation::Horizontal,
+                                set_spacing: 8,
+
+                                gtk::Label {
+                                    set_width_chars: 22,
+                                    set_xalign: 0.0,
+                                    set_label: &fl!(I18N, "msvdd-vf-nvd-msvdd-offset"),
+                                },
+                                gtk::Scale {
+                                    set_adjustment: model.nvd_msvdd_offset_adjustment.as_ref().unwrap(),
+                                    set_orientation: gtk::Orientation::Horizontal,
+                                    set_hexpand: true,
+                                    set_draw_value: false,
+                                    #[watch]
+                                    set_sensitive: model.msvdd_domain_editable(NvidiaClockDomain::Nvd),
+                                },
+                                gtk::SpinButton {
+                                    set_adjustment: model.nvd_msvdd_offset_adjustment.as_ref().unwrap(),
+                                    set_digits: 3,
+                                    set_width_chars: 10,
+                                    #[watch]
+                                    set_sensitive: model.msvdd_domain_editable(NvidiaClockDomain::Nvd),
+                                    connect_value_changed[model, sender] => move |button| {
+                                        if model.syncing_adjustments.get() {
+                                            return;
+                                        }
+                                        let sender = sender.clone();
+                                        let value = button.value();
+                                        model.adjustment_input_debouncers.nvd_msvdd.schedule(move || {
+                                            sender.input(MsvddCurveViewerMsg::SetDomainMsvddMv(
+                                                NvidiaClockDomain::Nvd,
                                                 value,
                                             ));
                                         });
@@ -759,6 +946,7 @@ impl relm4::Component for MsvddCurveViewer {
                 | MsvddCurveViewerMsg::EditDomain(_)
                 | MsvddCurveViewerMsg::SetDomainOffsetMhz(_, _)
                 | MsvddCurveViewerMsg::SetCompositeMsvddMv(_)
+                | MsvddCurveViewerMsg::SetDomainMsvddMv(_, _)
                 | MsvddCurveViewerMsg::SetNvdExperimental(_)
                 | MsvddCurveViewerMsg::CursorUpdate { .. }
                 | MsvddCurveViewerMsg::DragStart
@@ -821,6 +1009,17 @@ impl relm4::Component for MsvddCurveViewer {
                     }
                 }
             }
+            MsvddCurveViewerMsg::SetDomainMsvddMv(domain, value) => {
+                if self.msvdd_domain_editable(domain) {
+                    let value = mv_to_uv(value);
+                    if self.draft_voltage_offset(domain) != Some(value)
+                        && let Some(draft) = self.draft.borrow_mut().as_mut()
+                    {
+                        draft.domains.entry(domain).or_default().msvdd_offset_uv = Some(value);
+                        self.mark_draft_changed();
+                    }
+                }
+            }
             MsvddCurveViewerMsg::SetPropagationRatio(value) => {
                 if self.propagation_editable() {
                     let value = ratio_to_u16_16(value);
@@ -842,16 +1041,33 @@ impl relm4::Component for MsvddCurveViewer {
                 }
             }
             MsvddCurveViewerMsg::SetNvdExperimental(enabled) => {
-                if self.contract_verified()
-                    && self.nvd_experimental() != enabled
-                    && let Some(draft) = self.draft.borrow_mut().as_mut()
-                {
-                    draft
-                        .domains
-                        .entry(NvidiaClockDomain::Nvd)
-                        .or_default()
-                        .experimental = enabled;
-                    self.mark_draft_changed();
+                if self.contract_verified() && self.nvd_experimental() != enabled {
+                    let runtime = self
+                        .info
+                        .borrow()
+                        .as_ref()
+                        .and_then(|info| {
+                            info.domains
+                                .iter()
+                                .find(|domain| domain.domain == NvidiaClockDomain::Nvd)
+                        })
+                        .cloned();
+                    if let Some(draft) = self.draft.borrow_mut().as_mut() {
+                        let nvd = draft.domains.entry(NvidiaClockDomain::Nvd).or_default();
+                        nvd.experimental = enabled;
+                        if !enabled && let Some(runtime) = runtime {
+                            nvd.frequency_offset_khz = runtime.clock_offset_khz;
+                            nvd.point_offsets_khz.clear();
+                            nvd.point_offsets_khz.extend(
+                                runtime
+                                    .points
+                                    .iter()
+                                    .filter(|point| point.control_freq_offset_khz != 0)
+                                    .map(|point| (point.index, point.control_freq_offset_khz)),
+                            );
+                        }
+                        self.mark_draft_changed();
+                    }
                 }
             }
             MsvddCurveViewerMsg::CursorUpdate { x, y, modifiers } => {
@@ -959,7 +1175,11 @@ impl MsvddCurveViewer {
             visible_range_end: Some(gtk::Adjustment::new(100.0, 0.0, 100.0, 1.0, 10.0, 0.0)),
             xbar_offset_adjustment: Some(gtk::Adjustment::new(0.0, -1.0, 1.0, 7.5, 15.0, 0.0)),
             sys_offset_adjustment: Some(gtk::Adjustment::new(0.0, -1.0, 1.0, 7.5, 15.0, 0.0)),
+            nvd_offset_adjustment: Some(gtk::Adjustment::new(0.0, -15.0, 15.0, 7.5, 15.0, 0.0)),
             msvdd_offset_adjustment: Some(gtk::Adjustment::new(0.0, 0.0, 0.0, 5.0, 10.0, 0.0)),
+            xbar_msvdd_offset_adjustment: Some(gtk::Adjustment::new(0.0, 0.0, 0.0, 5.0, 10.0, 0.0)),
+            sys_msvdd_offset_adjustment: Some(gtk::Adjustment::new(0.0, 0.0, 0.0, 5.0, 10.0, 0.0)),
+            nvd_msvdd_offset_adjustment: Some(gtk::Adjustment::new(0.0, 0.0, 0.0, 5.0, 10.0, 0.0)),
             propagation_ratio_adjustment: Some(gtk::Adjustment::new(
                 0.0,
                 0.0,
@@ -1045,9 +1265,10 @@ impl MsvddCurveViewer {
     }
 
     fn domain_offset_editable(&self, selected: NvidiaClockDomain) -> bool {
-        if !self.contract_verified()
-            || !matches!(selected, NvidiaClockDomain::Xbar | NvidiaClockDomain::Sys)
-        {
+        if !self.contract_verified() || selected == NvidiaClockDomain::Gpc {
+            return false;
+        }
+        if selected == NvidiaClockDomain::Nvd && !self.nvd_experimental() {
             return false;
         }
         self.info.borrow().as_ref().is_some_and(|info| {
@@ -1055,10 +1276,18 @@ impl MsvddCurveViewer {
                 .iter()
                 .find(|domain| domain.domain == selected)
                 .is_some_and(|domain| {
-                    matches!(
-                        (domain.clock_offset_min_khz, domain.clock_offset_max_khz),
-                        (Some(min), Some(max)) if min <= max
-                    )
+                    match (domain.clock_offset_min_khz, domain.clock_offset_max_khz) {
+                        (Some(min), Some(max)) if selected == NvidiaClockDomain::Nvd => matches!(
+                            (
+                                domain.clock_offset_validated_min_khz,
+                                domain.clock_offset_validated_max_khz,
+                            ),
+                            (Some(validated_min), Some(validated_max))
+                                if min.max(validated_min) <= max.min(validated_max)
+                        ),
+                        (Some(min), Some(max)) => min <= max,
+                        _ => false,
+                    }
                 })
         })
     }
@@ -1067,11 +1296,18 @@ impl MsvddCurveViewer {
         self.contract_verified() && self.msvdd_range().is_some()
     }
 
+    fn msvdd_domain_editable(&self, selected: NvidiaClockDomain) -> bool {
+        self.contract_verified() && self.msvdd_domain_range(selected).is_some()
+    }
+
     fn point_editable(&self) -> bool {
         if !self.contract_verified() {
             return false;
         }
         self.selected_domain_snapshot().is_some_and(|domain| {
+            if domain.domain == NvidiaClockDomain::Nvd && !self.nvd_experimental() {
+                return false;
+            }
             self.point_offset_range(&domain, self.selected_point.get())
                 .is_some()
         })
@@ -1175,12 +1411,20 @@ impl MsvddCurveViewer {
         let (
             Some(xbar_offset_adjustment),
             Some(sys_offset_adjustment),
+            Some(nvd_offset_adjustment),
             Some(msvdd_offset_adjustment),
+            Some(xbar_msvdd_offset_adjustment),
+            Some(sys_msvdd_offset_adjustment),
+            Some(nvd_msvdd_offset_adjustment),
             Some(propagation_ratio_adjustment),
         ) = (
             self.xbar_offset_adjustment.as_ref(),
             self.sys_offset_adjustment.as_ref(),
+            self.nvd_offset_adjustment.as_ref(),
             self.msvdd_offset_adjustment.as_ref(),
+            self.xbar_msvdd_offset_adjustment.as_ref(),
+            self.sys_msvdd_offset_adjustment.as_ref(),
+            self.nvd_msvdd_offset_adjustment.as_ref(),
             self.propagation_ratio_adjustment.as_ref(),
         )
         else {
@@ -1188,6 +1432,7 @@ impl MsvddCurveViewer {
         };
         self.sync_domain_offset_adjustment(NvidiaClockDomain::Xbar, xbar_offset_adjustment);
         self.sync_domain_offset_adjustment(NvidiaClockDomain::Sys, sys_offset_adjustment);
+        self.sync_domain_offset_adjustment(NvidiaClockDomain::Nvd, nvd_offset_adjustment);
         if let Some((min, max)) = self.msvdd_range() {
             msvdd_offset_adjustment.set_lower(f64::from(min) / 1000.0);
             msvdd_offset_adjustment.set_upper(f64::from(max) / 1000.0);
@@ -1195,6 +1440,9 @@ impl MsvddCurveViewer {
         if let Some(value) = self.composite_msvdd_value() {
             msvdd_offset_adjustment.set_value(f64::from(value) / 1000.0);
         }
+        self.sync_msvdd_domain_adjustment(NvidiaClockDomain::Xbar, xbar_msvdd_offset_adjustment);
+        self.sync_msvdd_domain_adjustment(NvidiaClockDomain::Sys, sys_msvdd_offset_adjustment);
+        self.sync_msvdd_domain_adjustment(NvidiaClockDomain::Nvd, nvd_msvdd_offset_adjustment);
         if let Some(value) = self.draft_propagation_ratio() {
             propagation_ratio_adjustment.set_value(u16_16_to_ratio(value));
         }
@@ -1226,10 +1474,35 @@ impl MsvddCurveViewer {
             return;
         };
         if let (Some(min), Some(max)) = (domain.clock_offset_min_khz, domain.clock_offset_max_khz) {
+            let (min, max) = if selected == NvidiaClockDomain::Nvd {
+                let Some(validated_min) = domain.clock_offset_validated_min_khz else {
+                    return;
+                };
+                let Some(validated_max) = domain.clock_offset_validated_max_khz else {
+                    return;
+                };
+                (min.max(validated_min), max.min(validated_max))
+            } else {
+                (min, max)
+            };
             adjustment.set_lower(f64::from(min) / 1000.0);
             adjustment.set_upper(f64::from(max) / 1000.0);
         }
         if let Some(value) = self.draft_domain_offset(selected) {
+            adjustment.set_value(f64::from(value) / 1000.0);
+        }
+    }
+
+    fn sync_msvdd_domain_adjustment(
+        &self,
+        selected: NvidiaClockDomain,
+        adjustment: &gtk::Adjustment,
+    ) {
+        if let Some((min, max)) = self.msvdd_domain_range(selected) {
+            adjustment.set_lower(f64::from(min) / 1000.0);
+            adjustment.set_upper(f64::from(max) / 1000.0);
+        }
+        if let Some(value) = self.draft_voltage_offset(selected) {
             adjustment.set_value(f64::from(value) / 1000.0);
         }
     }
@@ -1252,6 +1525,24 @@ impl MsvddCurveViewer {
             upper = upper.min(domain.voltage_offset_validated_max_uv?);
         }
         (lower <= upper).then_some((lower, upper))
+    }
+
+    fn msvdd_domain_range(&self, selected: NvidiaClockDomain) -> Option<(i32, i32)> {
+        if !matches!(
+            selected,
+            NvidiaClockDomain::Xbar | NvidiaClockDomain::Sys | NvidiaClockDomain::Nvd
+        ) {
+            return None;
+        }
+        let info = self.info.borrow();
+        let domain = info
+            .as_ref()?
+            .domains
+            .iter()
+            .find(|domain| domain.domain == selected)?;
+        let min = domain.voltage_offset_validated_min_uv?;
+        let max = domain.voltage_offset_validated_max_uv?;
+        (min <= max).then_some((min, max))
     }
 
     fn composite_msvdd_value(&self) -> Option<i32> {
@@ -1310,11 +1601,11 @@ impl MsvddCurveViewer {
             fl!(I18N, "msvdd-vf-draft-runtime")
         };
         let unknown = fl!(I18N, "msvdd-vf-value-unknown");
-        let reason = info
-            .contract
-            .reason
-            .clone()
-            .unwrap_or_else(|| fl!(I18N, "msvdd-vf-no-reason"));
+        // A verified contract normally has no failure reason. Rendering the
+        // generic "no reason reported" fallback there makes a healthy state
+        // look like an unexplained error; reserve the second line for an
+        // actual driver/contract reason.
+        let reason = info.contract.reason.clone().unwrap_or_default();
         fl!(
             I18N,
             "msvdd-vf-contract-summary",
@@ -1331,7 +1622,7 @@ impl MsvddCurveViewer {
         let Some(domain) = self.selected_domain_snapshot() else {
             return fl!(I18N, "msvdd-vf-unavailable");
         };
-        fl!(
+        let summary = fl!(
             I18N,
             "msvdd-vf-domain-summary",
             domain = domain_name(domain.domain),
@@ -1359,7 +1650,33 @@ impl MsvddCurveViewer {
                 "{:+}",
                 self.draft_domain_offset(domain.domain).unwrap_or_default() as f64 / 1000.0
             ),
-        )
+        );
+        let frequency_status = domain.frequency_status.map_or_else(
+            || {
+                let reason = self
+                    .info
+                    .borrow()
+                    .as_ref()
+                    .and_then(|info| info.frequency_domain_status_error.clone())
+                    .unwrap_or_else(|| fl!(I18N, "msvdd-vf-no-reason"));
+                fl!(
+                    I18N,
+                    "msvdd-vf-frequency-status-unavailable",
+                    reason = reason,
+                )
+            },
+            |status| {
+                fl!(
+                    I18N,
+                    "msvdd-vf-frequency-status",
+                    target = format!("{:.3}", f64::from(status.target_khz) / 1000.0),
+                    actual = format!("{:.3}", f64::from(status.actual_khz) / 1000.0),
+                    source = format!("0x{:08x}", status.clock_source),
+                    flags = format!("0x{:08x}", status.flags),
+                )
+            },
+        );
+        format!("{summary}\n{frequency_status}")
     }
 
     fn msvdd_range_text(&self) -> String {
@@ -1858,6 +2175,12 @@ impl MsvddCurveViewer {
 
     fn draw_chart(&self, ctx: &cairo::Context, width: i32, height: i32, colors: PlotColorScheme) {
         let domains = self.visible_domains();
+        let msvdd_target_mv = self
+            .info
+            .borrow()
+            .as_ref()
+            .and_then(|info| info.voltage_rails.iter().find(|rail| rail.rail == 1))
+            .map(|rail| i64::from(rail.current_target_uv).div_euclid(1000));
         let plotted: Vec<_> = domains
             .iter()
             .filter_map(|domain| {
@@ -1867,7 +2190,7 @@ impl MsvddCurveViewer {
                 (start < end).then_some((domain, raw_request, resolved_request, start, end))
             })
             .collect();
-        let coords: Vec<_> = plotted
+        let mut coords: Vec<_> = plotted
             .iter()
             .flat_map(|(domain, raw_request, resolved_request, start, end)| {
                 domain.points[*start..*end]
@@ -1896,6 +2219,17 @@ impl MsvddCurveViewer {
                     })
             })
             .collect();
+        if let Some(voltage) = msvdd_target_mv {
+            for (domain, _, _, _, _) in &plotted {
+                if let Some(status) = domain.frequency_status {
+                    coords.push((voltage, i64::from(status.target_khz).div_euclid(1000)));
+                    coords.push((voltage, i64::from(status.actual_khz).div_euclid(1000)));
+                }
+                if let Some(measured) = domain.measured_clock_khz {
+                    coords.push((voltage, i64::from(measured).div_euclid(1000)));
+                }
+            }
+        }
         let Some(min_voltage) = coords.iter().map(|(voltage, _)| *voltage).min() else {
             return;
         };
@@ -1992,7 +2326,8 @@ impl MsvddCurveViewer {
                 .iter()
                 .map(|(voltage, freq)| (voltage / 1000, freq / 1000))
                 .collect();
-            if runtime != resolved_requested {
+            let resolved_matches_runtime = runtime == resolved_requested;
+            if !resolved_matches_runtime {
                 let runtime_color = color.mix(0.45);
                 chart
                     .draw_series(LineSeries::new(
@@ -2031,11 +2366,48 @@ impl MsvddCurveViewer {
                 .unwrap()
                 .label(format!(
                     "{name} {}",
-                    fl!(I18N, "msvdd-vf-legend-constraint-preview")
+                    if resolved_matches_runtime {
+                        fl!(I18N, "msvdd-vf-legend-runtime")
+                    } else {
+                        fl!(I18N, "msvdd-vf-legend-constraint-preview")
+                    }
                 ))
                 .legend(move |(x, y)| {
                     Rectangle::new([(x - 15, y + 2), (x, y - 1)], color.filled())
                 });
+            if let (Some(voltage), Some(status)) = (msvdd_target_mv, domain.frequency_status) {
+                let target = (voltage, i64::from(status.target_khz).div_euclid(1000));
+                let actual = (voltage, i64::from(status.actual_khz).div_euclid(1000));
+                let target_style = ShapeStyle::from(&color).stroke_width(2);
+                chart
+                    .draw_series(std::iter::once(Circle::new(target, 7, target_style)))
+                    .unwrap()
+                    .label(format!(
+                        "{name} {}",
+                        fl!(I18N, "msvdd-vf-legend-frequency-target")
+                    ))
+                    .legend(move |(x, y)| Circle::new((x - 7, y), 6, target_style));
+                chart
+                    .draw_series(std::iter::once(Circle::new(actual, 4, color.filled())))
+                    .unwrap()
+                    .label(format!(
+                        "{name} {}",
+                        fl!(I18N, "msvdd-vf-legend-frequency-actual")
+                    ))
+                    .legend(move |(x, y)| Circle::new((x - 7, y), 4, color.filled()));
+            }
+            if let (Some(voltage), Some(measured)) = (msvdd_target_mv, domain.measured_clock_khz) {
+                let physical = (voltage, i64::from(measured).div_euclid(1000));
+                let physical_style = ShapeStyle::from(&color).stroke_width(2);
+                chart
+                    .draw_series(std::iter::once(Cross::new(physical, 7, physical_style)))
+                    .unwrap()
+                    .label(format!(
+                        "{name} {}",
+                        fl!(I18N, "msvdd-vf-legend-frequency-physical")
+                    ))
+                    .legend(move |(x, y)| Cross::new((x - 7, y), 6, physical_style));
+            }
         }
 
         let selected_domain = self
@@ -2330,9 +2702,23 @@ mod tests {
             domain,
             clock_offset_min_khz: Some(-1_000_000),
             clock_offset_max_khz: Some(1_000_000),
+            clock_offset_validated_min_khz: (domain == NvidiaClockDomain::Nvd).then_some(-15_000),
+            clock_offset_validated_max_khz: (domain == NvidiaClockDomain::Nvd).then_some(15_000),
             factory_clock_offset_khz: Some(45_000),
             clock_offset_khz: Some(0),
             measured_clock_khz: Some(base_freq),
+            frequency_status: Some(lact_schema::NvidiaFrequencyDomainStatus {
+                api_domain: match domain {
+                    NvidiaClockDomain::Gpc => 0x0000_0001,
+                    NvidiaClockDomain::Xbar => 0x0000_0002,
+                    NvidiaClockDomain::Sys => 0x0000_0004,
+                    NvidiaClockDomain::Nvd => 0x0010_0000,
+                },
+                flags: 0,
+                actual_khz: base_freq,
+                target_khz: base_freq + 15_000,
+                clock_source: 0,
+            }),
             voltage_rail: Some(1),
             voltage_offset_uv: Some(0),
             voltage_offset_min_uv: None,
@@ -2426,6 +2812,16 @@ mod tests {
         assert!(text.contains("1000.000"));
         assert!(viewer.msvdd_range().is_none());
         assert!(!viewer.msvdd_editable());
+    }
+
+    #[test]
+    fn selected_domain_exposes_literal_rm_target_and_actual_fields() {
+        let viewer = MsvddCurveViewer::default();
+        viewer.load_snapshot(Some(test_info()), None);
+        let text = viewer.selected_domain_text();
+        assert!(text.contains("215.000"));
+        assert!(text.contains("200.000"));
+        assert!(text.contains("0x00000000"));
     }
 
     #[test]
@@ -2602,6 +2998,16 @@ mod tests {
         assert!(viewer.domain_offset_editable(NvidiaClockDomain::Xbar));
         assert!(viewer.domain_offset_editable(NvidiaClockDomain::Sys));
         assert!(!viewer.domain_offset_editable(NvidiaClockDomain::Nvd));
+        viewer
+            .draft
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .domains
+            .get_mut(&NvidiaClockDomain::Nvd)
+            .unwrap()
+            .experimental = true;
+        assert!(viewer.domain_offset_editable(NvidiaClockDomain::Nvd));
     }
 
     #[test]
@@ -2617,6 +3023,25 @@ mod tests {
             .unwrap()
             .allow_unverified_propagation_control = true;
         assert!(viewer.propagation_editable());
+    }
+
+    #[test]
+    fn nvd_point_editor_remains_disabled_without_adopted_control() {
+        let viewer = MsvddCurveViewer::default();
+        viewer.load_snapshot(Some(test_info()), None);
+        viewer.select_edit_domain(NvidiaClockDomain::Nvd);
+        assert!(!viewer.point_editable());
+
+        viewer
+            .draft
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .domains
+            .get_mut(&NvidiaClockDomain::Nvd)
+            .unwrap()
+            .experimental = true;
+        assert!(!viewer.point_editable());
     }
 
     #[test]
@@ -2708,6 +3133,19 @@ mod tests {
 
         assert!(viewer.msvdd_range_text().contains("Mixed"));
         assert_eq!(viewer.composite_msvdd_value(), None);
+        assert_eq!(
+            viewer.draft_voltage_offset(NvidiaClockDomain::Xbar),
+            Some(0)
+        );
+        assert_eq!(
+            viewer.draft_voltage_offset(NvidiaClockDomain::Sys),
+            Some(10_000)
+        );
+        assert_eq!(viewer.draft_voltage_offset(NvidiaClockDomain::Nvd), Some(0));
+        assert!(viewer.msvdd_domain_editable(NvidiaClockDomain::Xbar));
+        assert!(viewer.msvdd_domain_editable(NvidiaClockDomain::Sys));
+        assert!(viewer.msvdd_domain_editable(NvidiaClockDomain::Nvd));
+        assert!(!viewer.msvdd_domain_editable(NvidiaClockDomain::Gpc));
     }
 
     #[test]

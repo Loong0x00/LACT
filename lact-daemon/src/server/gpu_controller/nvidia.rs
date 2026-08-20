@@ -196,7 +196,9 @@ impl NvidiaGpuController {
                         || config.msvdd_offset_uv.is_some()
                         || !config.point_offsets_khz.is_empty()
                 }
-                lact_schema::NvidiaClockDomain::Nvd => config.msvdd_offset_uv.is_some(),
+                lact_schema::NvidiaClockDomain::Nvd => {
+                    config.frequency_offset_khz.is_some() || config.msvdd_offset_uv.is_some()
+                }
                 lact_schema::NvidiaClockDomain::Gpc => false,
             });
         if !has_supported_request {

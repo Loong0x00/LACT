@@ -2,15 +2,16 @@
 //!
 //! These layouts are not a stable Nvidia API. Read paths discover point banks
 //! and bounds from fresh INFO responses. The write path is a full-preimage
-//! transaction for XBAR/SYS domain and point frequency offsets plus the
-//! composite XBAR/SYS/NVD MSVDD rail offset. NVD point/frequency and propagation
-//! drafts remain read-only until their own adoption gates pass.
+//! transaction for XBAR/SYS point offsets, XBAR/SYS domain offsets, independent
+//! XBAR/SYS/NVD MSVDD mapping offsets, and explicitly gated NVD domain frequency
+//! plus GPC-to-XBAR propagation controls. NVD point writes remain disabled after
+//! fresh readback rejected both tested directions.
 
 use super::driver::DriverHandle;
 use anyhow::{Context, anyhow, ensure};
 use lact_schema::{
-    NvidiaClockDomain, NvidiaDomainVfPoint, NvidiaGpcXbarPropagation, NvidiaMultiDomainVfInfo,
-    NvidiaPrivateApiContract, NvidiaPrivateApiState, NvidiaVfDomain,
+    NvidiaClockDomain, NvidiaDomainVfPoint, NvidiaFrequencyDomainStatus, NvidiaGpcXbarPropagation,
+    NvidiaMultiDomainVfInfo, NvidiaPrivateApiContract, NvidiaPrivateApiState, NvidiaVfDomain,
     config::{BlackwellContractBinding, BlackwellControlConfiguration},
 };
 use sha2::{Digest, Sha256};
@@ -57,6 +58,28 @@ const CLK_TOP_PROP_RELS_GET_CONTROL: u32 = 0x2080_9083;
 const CLK_TOP_PROP_RELS_SET_CONTROL: u32 = 0x2080_d084;
 const CLK_TOP_PROP_RELS_INFO_SIZE: usize = 0x1518;
 const CLK_TOP_PROP_RELS_CONTROL_SIZE: usize = 0x0c18;
+#[cfg(test)]
+const CLK_VF_RELS_GET_INFO: u32 = 0x2080_9070;
+#[cfg(test)]
+const CLK_VF_RELS_GET_STATUS: u32 = 0x2080_9071;
+#[cfg(test)]
+const CLK_VF_RELS_INFO_SIZE: usize = 0x77b0;
+#[cfg(test)]
+const CLK_VF_RELS_STATUS_SIZE: usize = 0x1214;
+#[cfg(test)]
+const PERF_LIMITS_GET_STATUS_V2: u32 = 0x2080_a079;
+#[cfg(test)]
+const PERF_LIMITS_GET_STATUS_V2_SIZE: usize = 0x14804;
+#[cfg(test)]
+const VOLT_PMUMON_GET_SAMPLES: u32 = 0x2080_b216;
+#[cfg(test)]
+const VOLT_PMUMON_GET_SAMPLES_SIZE: usize = 0x0658;
+#[cfg(test)]
+const CLK_PMUMON_DOMAINS_GET_SAMPLES: u32 = 0x2080_1037;
+#[cfg(test)]
+const CLK_PMUMON_DOMAINS_GET_SAMPLES_SIZE: usize = 0x1788;
+const CLK_FREQ_DOMAIN_GRP_GET_STATUS: u32 = 0x2080_9062;
+const CLK_FREQ_DOMAIN_GRP_GET_STATUS_SIZE: usize = 0x0288;
 
 const PRIMARY_MASK_OFFSET: usize = 0x004;
 const PRIMARY_MASK_WORDS: usize = 64;
@@ -110,6 +133,51 @@ const PROP_REL_RATIO_OFFSET: usize = 0x008;
 const PROP_REL_RATIO_TYPE: u8 = 3;
 const PROP_DOMAIN_GPC: u8 = 0;
 const PROP_DOMAIN_XBAR: u8 = 1;
+#[cfg(test)]
+const VF_REL_STATUS_HEADER_SIZE: usize = 0x014;
+#[cfg(test)]
+const VF_REL_STATUS_MASK_OFFSET: usize = 0x004;
+#[cfg(test)]
+const VF_REL_STATUS_ENTRY_BASE: usize = 0x024;
+#[cfg(test)]
+const VF_REL_STATUS_ENTRY_STRIDE: usize = 0x012;
+#[cfg(test)]
+const VF_REL_STATUS_CAPACITY: usize = 255;
+#[cfg(test)]
+const VF_REL_TYPE9_FIRST: usize = 13;
+#[cfg(test)]
+const VF_REL_TYPE9_LAST: usize = 17;
+#[cfg(test)]
+const VF_REL_TYPE9: u16 = 9;
+#[cfg(test)]
+const PERF_LIMIT_ENTRY_BASE: usize = 0x004;
+#[cfg(test)]
+const PERF_LIMIT_ENTRY_STRIDE: usize = 0x148;
+#[cfg(test)]
+const PERF_LIMIT_ENTRY_VALID_OFFSET: usize = 0x13c;
+#[cfg(test)]
+const PERF_LIMIT_ENTRY_FREQ_KHZ_OFFSET: usize = 0x144;
+#[cfg(test)]
+const KNOWN_PERF_LIMIT_IDS: [u32; 8] = [0x41, 0x42, 0x43, 0x46, 0x48, 0x4d, 0xe9, 0xea];
+#[cfg(test)]
+const PERF_CF_MIN_LIMIT_IDS: [u32; 3] = [0xd0, 0xd1, 0xd2];
+#[cfg(test)]
+const PMUMON_NUM_SAMPLES_OFFSET: usize = 0x00c;
+#[cfg(test)]
+const PMUMON_RESET_COUNT_OFFSET: usize = 0x010;
+#[cfg(test)]
+const PMUMON_RETRIEVAL_MODE_OFFSET: usize = 0x014;
+#[cfg(test)]
+const PMUMON_SAMPLE_BASE: usize = 0x018;
+#[cfg(test)]
+const VOLT_PMUMON_SAMPLE_STRIDE: usize = 0x020;
+#[cfg(test)]
+const VOLT_PMUMON_UV_WORDS: usize = 6;
+#[cfg(test)]
+const CLK_PMUMON_SAMPLE_STRIDE: usize = 0x018;
+const FREQ_DOMAIN_GRP_RECORD_BASE: usize = 0x008;
+const FREQ_DOMAIN_GRP_RECORD_STRIDE: usize = 0x014;
+const FREQ_DOMAIN_GRP_API_DOMAINS: [u32; 4] = [0x0000_0001, 0x0000_0002, 0x0000_0004, 0x0010_0000];
 
 // This is not a vendor-published safe range. Both endpoints must pass the
 // ignored live adoption/restore test on the complete contract pinned above.
@@ -117,6 +185,8 @@ const VALIDATED_MSVDD_OFFSET_MIN_UV: i32 = -50_000;
 const VALIDATED_MSVDD_OFFSET_MAX_UV: i32 = 50_000;
 const VALIDATED_POINT_OFFSET_MIN_KHZ: i32 = -1_000_000;
 const VALIDATED_POINT_OFFSET_MAX_KHZ: i32 = 1_000_000;
+const VALIDATED_NVD_DOMAIN_OFFSET_MIN_KHZ: i32 = -15_000;
+const VALIDATED_NVD_DOMAIN_OFFSET_MAX_KHZ: i32 = 15_000;
 const VALIDATED_PROP_RATIO_MIN_U16_16: u32 = 0x0000_e560;
 const VALIDATED_PROP_RATIO_MAX_U16_16: u32 = 0x0000_f333;
 
@@ -126,6 +196,47 @@ const DOMAIN_LAYOUT: [(NvidiaClockDomain, usize, u8); 4] = [
     (NvidiaClockDomain::Sys, 3, 1),
     (NvidiaClockDomain::Nvd, 4, 1),
 ];
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct VfRelationRuntimeStatus {
+    relation_index: usize,
+    relation_type: u16,
+    current_mhz: u16,
+    output_ordinal_one_based_inferred: u16,
+    current_tuple_index_inferred: u16,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PerfLimitRuntimeStatus {
+    limit_id: u32,
+    valid: bool,
+    frequency_khz: u32,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct VoltPmuMonRuntimeSample {
+    sequence_id: u32,
+    head_index: u32,
+    reset_count: u32,
+    timestamp_ns: u64,
+    uv_words: [u32; VOLT_PMUMON_UV_WORDS],
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ClockPmuMonRuntimeSample {
+    sequence_id: u32,
+    head_index: u32,
+    reset_count: u32,
+    timestamp_ns: u64,
+    programmed_gpc_khz: u32,
+    programmed_dram_khz: u32,
+    programmed_nvd_khz: u32,
+    active_gpc_khz: u32,
+}
 
 struct DisableRom<'a>(&'a Path);
 
@@ -205,6 +316,25 @@ pub(super) fn read(
     for domain in &mut domains {
         domain.measured_clock_khz = measure_clock(driver, domain.domain).ok();
     }
+    let frequency_domain_status_error = match read_frequency_domain_group_status(driver) {
+        Ok(statuses) => {
+            for frequency_status in statuses {
+                let Some(domain_id) = frequency_status_domain(frequency_status.api_domain) else {
+                    continue;
+                };
+                if let Some(domain) = domains
+                    .iter_mut()
+                    .find(|candidate| candidate.domain == domain_id)
+                {
+                    domain.frequency_status = Some(frequency_status);
+                }
+            }
+            None
+        }
+        Err(err) => Some(format!(
+            "fresh private frequency-domain STATUS failed: {err:#}"
+        )),
+    };
     let gpc_to_xbar_propagation = match read_gpc_to_xbar_propagation(driver) {
         Ok((propagation, fingerprint)) => {
             contract.propagation_topology_fingerprint = Some(fingerprint);
@@ -222,6 +352,7 @@ pub(super) fn read(
         contract,
         read_timestamp_ms: now_ms(),
         domains,
+        frequency_domain_status_error,
         gpc_to_xbar_propagation,
         ..Default::default()
     })
@@ -360,12 +491,15 @@ fn compile_domain_control(
     );
 
     let mut desired = before.to_vec();
-    for domain in [NvidiaClockDomain::Xbar, NvidiaClockDomain::Sys] {
-        let Some(requested) = config
-            .domains
-            .get(&domain)
-            .and_then(|domain| domain.frequency_offset_khz)
-        else {
+    for domain in [
+        NvidiaClockDomain::Xbar,
+        NvidiaClockDomain::Sys,
+        NvidiaClockDomain::Nvd,
+    ] {
+        let Some(domain_config) = config.domains.get(&domain) else {
+            continue;
+        };
+        let Some(requested) = domain_config.frequency_offset_khz else {
             continue;
         };
         let live = runtime
@@ -373,6 +507,29 @@ fn compile_domain_control(
             .iter()
             .find(|candidate| candidate.domain == domain)
             .with_context(|| format!("fresh runtime has no {domain:?} domain"))?;
+        if domain == NvidiaClockDomain::Nvd {
+            let live_offset = live
+                .clock_offset_khz
+                .context("fresh NVD domain offset is unavailable")?;
+            if requested == live_offset {
+                continue;
+            }
+            ensure!(
+                live.clock_offset_validated_min_khz == Some(VALIDATED_NVD_DOMAIN_OFFSET_MIN_KHZ)
+                    && live.clock_offset_validated_max_khz
+                        == Some(VALIDATED_NVD_DOMAIN_OFFSET_MAX_KHZ),
+                "fresh NVD exact-contract domain-frequency envelope is unavailable or changed"
+            );
+            ensure!(
+                domain_config.experimental,
+                "NVD frequency control requires explicit experimental opt-in because its consumer and workload correctness metric are not fully identified"
+            );
+            ensure!(
+                (VALIDATED_NVD_DOMAIN_OFFSET_MIN_KHZ..=VALIDATED_NVD_DOMAIN_OFFSET_MAX_KHZ)
+                    .contains(&requested),
+                "requested NVD domain offset {requested} kHz is outside the exact-contract experimental envelope {VALIDATED_NVD_DOMAIN_OFFSET_MIN_KHZ}..{VALIDATED_NVD_DOMAIN_OFFSET_MAX_KHZ} kHz",
+            );
+        }
         let min = live
             .clock_offset_min_khz
             .with_context(|| format!("fresh {domain:?} minimum offset is unavailable"))?;
@@ -394,11 +551,11 @@ fn compile_domain_control(
         store_i32(&mut desired, base + DOMAIN_FREQ_OFFSET, requested)?;
     }
 
-    compile_composite_msvdd_control(&mut desired, runtime, config)?;
+    compile_msvdd_domain_controls(&mut desired, runtime, config)?;
     Ok(desired)
 }
 
-fn compile_composite_msvdd_control(
+fn compile_msvdd_domain_controls(
     desired: &mut [u8],
     runtime: &NvidiaMultiDomainVfInfo,
     config: &BlackwellControlConfiguration,
@@ -419,7 +576,7 @@ fn compile_composite_msvdd_control(
     }
     ensure!(
         requested.iter().all(Option::is_some),
-        "composite MSVDD control requires XBAR, SYS and NVD offsets together"
+        "MSVDD domain control requires complete XBAR, SYS and NVD offsets"
     );
     let requested = requested.map(Option::unwrap);
 
@@ -443,19 +600,14 @@ fn compile_composite_msvdd_control(
             .voltage_offset_uv
             .with_context(|| format!("fresh {domain:?} MSVDD offset is unavailable"))?;
     }
-    let changes_voltage = requested != live;
-    if changes_voltage {
-        ensure!(
-            requested[0] == requested[1] && requested[1] == requested[2],
-            "changed composite MSVDD request must use one common XBAR/SYS/NVD offset"
-        );
-        ensure!(
-            (VALIDATED_MSVDD_OFFSET_MIN_UV..=VALIDATED_MSVDD_OFFSET_MAX_UV).contains(&requested[0]),
-            "requested composite MSVDD offset {} uV is outside the exact-contract experimental envelope {}..{} uV",
-            requested[0],
-            VALIDATED_MSVDD_OFFSET_MIN_UV,
-            VALIDATED_MSVDD_OFFSET_MAX_UV,
-        );
+    if requested != live {
+        for (domain, requested) in domains.into_iter().zip(requested) {
+            ensure!(
+                (VALIDATED_MSVDD_OFFSET_MIN_UV..=VALIDATED_MSVDD_OFFSET_MAX_UV)
+                    .contains(&requested),
+                "requested {domain:?} MSVDD offset {requested} uV is outside the exact-contract experimental envelope {VALIDATED_MSVDD_OFFSET_MIN_UV}..{VALIDATED_MSVDD_OFFSET_MAX_UV} uV",
+            );
+        }
     }
 
     for (domain, requested) in domains.into_iter().zip(requested) {
@@ -556,8 +708,6 @@ fn compile_vf_control(
         before.len()
     );
     validate_vf_control_records(before)?;
-    let point_offset_min_khz = VALIDATED_POINT_OFFSET_MIN_KHZ;
-    let point_offset_max_khz = VALIDATED_POINT_OFFSET_MAX_KHZ;
     let mut desired = before.to_vec();
     for domain in [NvidiaClockDomain::Xbar, NvidiaClockDomain::Sys] {
         let Some(domain_config) = config
@@ -573,9 +723,16 @@ fn compile_vf_control(
             .iter()
             .find(|candidate| candidate.domain == domain)
             .with_context(|| format!("fresh runtime has no {domain:?} V/F bank"))?;
+        let (point_offset_min_khz, point_offset_max_khz) = match domain {
+            NvidiaClockDomain::Xbar | NvidiaClockDomain::Sys => (
+                VALIDATED_POINT_OFFSET_MIN_KHZ,
+                VALIDATED_POINT_OFFSET_MAX_KHZ,
+            ),
+            NvidiaClockDomain::Gpc | NvidiaClockDomain::Nvd => unreachable!(),
+        };
         ensure!(
-            snapshot.point_offset_validated_min_khz == Some(VALIDATED_POINT_OFFSET_MIN_KHZ)
-                && snapshot.point_offset_validated_max_khz == Some(VALIDATED_POINT_OFFSET_MAX_KHZ),
+            snapshot.point_offset_validated_min_khz == Some(point_offset_min_khz)
+                && snapshot.point_offset_validated_max_khz == Some(point_offset_max_khz),
             "fresh {domain:?} exact-contract point envelope is unavailable or changed"
         );
         for (&native_index, &requested) in requests {
@@ -707,6 +864,257 @@ fn measure_clock(driver: &DriverHandle, domain: NvidiaClockDomain) -> anyhow::Re
         .query_private_control(CLK_MEASURE_FREQ, &mut params)
         .with_context(|| format!("Could not measure {domain:?} clock"))?;
     load_u32(&params, 4)
+}
+
+#[cfg(test)]
+fn read_type9_vf_relation_status(
+    driver: &DriverHandle,
+) -> anyhow::Result<[VfRelationRuntimeStatus; 5]> {
+    let mut info = vec![0; CLK_VF_RELS_INFO_SIZE];
+    driver
+        .query_private_control(CLK_VF_RELS_GET_INFO, &mut info)
+        .context("Could not read V/F relation INFO")?;
+    let mut status = vec![0; CLK_VF_RELS_STATUS_SIZE];
+    status[..VF_REL_STATUS_HEADER_SIZE].copy_from_slice(&info[..VF_REL_STATUS_HEADER_SIZE]);
+    driver
+        .query_private_control(CLK_VF_RELS_GET_STATUS, &mut status)
+        .context("Could not read V/F relation STATUS")?;
+
+    parse_type9_vf_relation_status(&status)
+}
+
+#[cfg(test)]
+fn parse_type9_vf_relation_status(status: &[u8]) -> anyhow::Result<[VfRelationRuntimeStatus; 5]> {
+    let parsed = (VF_REL_TYPE9_FIRST..=VF_REL_TYPE9_LAST)
+        .map(|relation_index| {
+            ensure!(
+                relation_index < VF_REL_STATUS_CAPACITY,
+                "V/F relation index exceeds STATUS capacity"
+            );
+            let mask_word = load_u32(
+                status,
+                VF_REL_STATUS_MASK_OFFSET + (relation_index / 32) * 4,
+            )?;
+            ensure!(
+                mask_word & (1 << (relation_index % 32)) != 0,
+                "V/F relation {relation_index} is absent from STATUS"
+            );
+            let record = VF_REL_STATUS_ENTRY_BASE + relation_index * VF_REL_STATUS_ENTRY_STRIDE;
+            let relation_type = load_u16(status, record)?;
+            ensure!(
+                relation_type == VF_REL_TYPE9,
+                "V/F relation {relation_index} has unexpected type {relation_type}"
+            );
+            Ok(VfRelationRuntimeStatus {
+                relation_index,
+                relation_type,
+                current_mhz: load_u16(status, record + 2)?,
+                output_ordinal_one_based_inferred: load_u16(status, record + 4)?,
+                current_tuple_index_inferred: load_u16(status, record + 6)?,
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    parsed
+        .try_into()
+        .map_err(|_| anyhow!("Expected exactly five type-9 V/F relations"))
+}
+
+#[cfg(test)]
+fn read_perf_limit_status<const N: usize>(
+    driver: &DriverHandle,
+    requested_ids: &[u32; N],
+) -> anyhow::Result<[PerfLimitRuntimeStatus; N]> {
+    let mut status = vec![0; PERF_LIMITS_GET_STATUS_V2_SIZE];
+    let requested_count = u32::try_from(N).context("PERF limit request count exceeds u32")?;
+    store_u32(&mut status, 0, requested_count)?;
+    for (entry, limit_id) in requested_ids.iter().copied().enumerate() {
+        store_u32(
+            &mut status,
+            PERF_LIMIT_ENTRY_BASE + entry * PERF_LIMIT_ENTRY_STRIDE,
+            limit_id,
+        )?;
+    }
+    driver
+        .query_private_control(PERF_LIMITS_GET_STATUS_V2, &mut status)
+        .context("Could not read known PERF limit candidates")?;
+    parse_perf_limit_status(&status, requested_ids)
+}
+
+#[cfg(test)]
+fn parse_perf_limit_status<const N: usize>(
+    status: &[u8],
+    requested_ids: &[u32; N],
+) -> anyhow::Result<[PerfLimitRuntimeStatus; N]> {
+    let requested_count = u32::try_from(N).context("PERF limit request count exceeds u32")?;
+    ensure!(
+        load_u32(status, 0)? == requested_count,
+        "PERF limit STATUS returned an unexpected entry count"
+    );
+    let parsed = requested_ids
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(entry, expected_id)| {
+            let record = PERF_LIMIT_ENTRY_BASE + entry * PERF_LIMIT_ENTRY_STRIDE;
+            let limit_id = load_u32(status, record)?;
+            ensure!(
+                limit_id == expected_id,
+                "PERF limit STATUS entry {entry} returned ID 0x{limit_id:02x}, expected 0x{expected_id:02x}"
+            );
+            Ok(PerfLimitRuntimeStatus {
+                limit_id,
+                valid: load_u8(status, record + PERF_LIMIT_ENTRY_VALID_OFFSET)? != 0,
+                frequency_khz: load_u32(status, record + PERF_LIMIT_ENTRY_FREQ_KHZ_OFFSET)?,
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    parsed
+        .try_into()
+        .map_err(|_| anyhow!("Expected exactly {N} requested PERF limits"))
+}
+
+#[cfg(test)]
+fn read_latest_volt_pmumon_sample(
+    driver: &DriverHandle,
+) -> anyhow::Result<VoltPmuMonRuntimeSample> {
+    let mut params = vec![0; VOLT_PMUMON_GET_SAMPLES_SIZE];
+    store_u32(&mut params, PMUMON_RETRIEVAL_MODE_OFFSET, 1)?;
+    driver
+        .query_private_control(VOLT_PMUMON_GET_SAMPLES, &mut params)
+        .context("Could not read latest voltage PMUMON sample")?;
+    parse_latest_volt_pmumon_sample(&params)
+}
+
+#[cfg(test)]
+fn parse_latest_volt_pmumon_sample(params: &[u8]) -> anyhow::Result<VoltPmuMonRuntimeSample> {
+    ensure!(
+        params.len() == VOLT_PMUMON_GET_SAMPLES_SIZE,
+        "Unexpected voltage PMUMON payload size"
+    );
+    ensure!(
+        PMUMON_SAMPLE_BASE + VOLT_PMUMON_SAMPLE_STRIDE <= params.len(),
+        "Voltage PMUMON payload cannot hold one sample"
+    );
+    ensure!(
+        load_u32(params, PMUMON_NUM_SAMPLES_OFFSET)? == 1,
+        "Voltage PMUMON latest mode did not return exactly one sample"
+    );
+    let mut uv_words = [0; VOLT_PMUMON_UV_WORDS];
+    for (index, value) in uv_words.iter_mut().enumerate() {
+        *value = load_u32(params, PMUMON_SAMPLE_BASE + 8 + index * 4)?;
+    }
+    Ok(VoltPmuMonRuntimeSample {
+        sequence_id: load_u32(params, 4)?,
+        head_index: load_u32(params, 8)?,
+        reset_count: load_u32(params, PMUMON_RESET_COUNT_OFFSET)?,
+        timestamp_ns: load_u64(params, PMUMON_SAMPLE_BASE)?,
+        uv_words,
+    })
+}
+
+#[cfg(test)]
+fn read_latest_clock_pmumon_sample(
+    driver: &DriverHandle,
+) -> anyhow::Result<ClockPmuMonRuntimeSample> {
+    let mut params = vec![0; CLK_PMUMON_DOMAINS_GET_SAMPLES_SIZE];
+    store_u32(&mut params, PMUMON_RETRIEVAL_MODE_OFFSET, 1)?;
+    driver
+        .query_private_control(CLK_PMUMON_DOMAINS_GET_SAMPLES, &mut params)
+        .context("Could not read latest clock-domain PMUMON sample")?;
+    parse_latest_clock_pmumon_sample(&params)
+}
+
+#[cfg(test)]
+fn parse_latest_clock_pmumon_sample(params: &[u8]) -> anyhow::Result<ClockPmuMonRuntimeSample> {
+    ensure!(
+        params.len() == CLK_PMUMON_DOMAINS_GET_SAMPLES_SIZE,
+        "Unexpected clock PMUMON payload size"
+    );
+    ensure!(
+        PMUMON_SAMPLE_BASE + CLK_PMUMON_SAMPLE_STRIDE <= params.len(),
+        "Clock PMUMON payload cannot hold one sample"
+    );
+    ensure!(
+        load_u32(params, PMUMON_NUM_SAMPLES_OFFSET)? == 1,
+        "Clock PMUMON latest mode did not return exactly one sample"
+    );
+    Ok(ClockPmuMonRuntimeSample {
+        sequence_id: load_u32(params, 4)?,
+        head_index: load_u32(params, 8)?,
+        reset_count: load_u32(params, PMUMON_RESET_COUNT_OFFSET)?,
+        timestamp_ns: load_u64(params, PMUMON_SAMPLE_BASE)?,
+        programmed_gpc_khz: load_u32(params, PMUMON_SAMPLE_BASE + 8)?,
+        programmed_dram_khz: load_u32(params, PMUMON_SAMPLE_BASE + 12)?,
+        programmed_nvd_khz: load_u32(params, PMUMON_SAMPLE_BASE + 16)?,
+        active_gpc_khz: load_u32(params, PMUMON_SAMPLE_BASE + 20)?,
+    })
+}
+
+fn read_frequency_domain_group_status(
+    driver: &DriverHandle,
+) -> anyhow::Result<[NvidiaFrequencyDomainStatus; 4]> {
+    let mut params = vec![0; CLK_FREQ_DOMAIN_GRP_GET_STATUS_SIZE];
+    let domain_count = u32::try_from(FREQ_DOMAIN_GRP_API_DOMAINS.len())
+        .context("frequency-domain request count exceeds u32")?;
+    store_u32(&mut params, 4, domain_count)?;
+    for (index, api_domain) in FREQ_DOMAIN_GRP_API_DOMAINS.iter().copied().enumerate() {
+        store_u32(
+            &mut params,
+            FREQ_DOMAIN_GRP_RECORD_BASE + index * FREQ_DOMAIN_GRP_RECORD_STRIDE + 4,
+            api_domain,
+        )?;
+    }
+    driver
+        .query_private_control(CLK_FREQ_DOMAIN_GRP_GET_STATUS, &mut params)
+        .context("Could not read frequency-domain group STATUS")?;
+    parse_frequency_domain_group_status(&params)
+}
+
+fn parse_frequency_domain_group_status(
+    params: &[u8],
+) -> anyhow::Result<[NvidiaFrequencyDomainStatus; 4]> {
+    let domain_count = u32::try_from(FREQ_DOMAIN_GRP_API_DOMAINS.len())
+        .context("frequency-domain request count exceeds u32")?;
+    ensure!(
+        params.len() == CLK_FREQ_DOMAIN_GRP_GET_STATUS_SIZE,
+        "Unexpected frequency-domain group STATUS payload size"
+    );
+    ensure!(
+        load_u32(params, 4)? == domain_count,
+        "Frequency-domain group STATUS returned an unexpected entry count"
+    );
+    let parsed = FREQ_DOMAIN_GRP_API_DOMAINS
+        .into_iter()
+        .enumerate()
+        .map(|(index, expected_domain)| {
+            let record = FREQ_DOMAIN_GRP_RECORD_BASE + index * FREQ_DOMAIN_GRP_RECORD_STRIDE;
+            let api_domain = load_u32(params, record + 4)?;
+            ensure!(
+                api_domain == expected_domain,
+                "Frequency-domain group entry {index} returned API domain 0x{api_domain:08x}, expected 0x{expected_domain:08x}"
+            );
+            Ok(NvidiaFrequencyDomainStatus {
+                api_domain,
+                flags: load_u32(params, record)?,
+                actual_khz: load_u32(params, record + 8)?,
+                target_khz: load_u32(params, record + 12)?,
+                clock_source: load_u32(params, record + 16)?,
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    parsed
+        .try_into()
+        .map_err(|_| anyhow!("Expected exactly four frequency-domain group records"))
+}
+
+fn frequency_status_domain(api_domain: u32) -> Option<NvidiaClockDomain> {
+    match api_domain {
+        0x0000_0001 => Some(NvidiaClockDomain::Gpc),
+        0x0000_0002 => Some(NvidiaClockDomain::Xbar),
+        0x0000_0004 => Some(NvidiaClockDomain::Sys),
+        0x0010_0000 => Some(NvidiaClockDomain::Nvd),
+        _ => None,
+    }
 }
 
 fn set_and_verify_domain_control(driver: &DriverHandle, desired: &[u8]) -> anyhow::Result<()> {
@@ -1281,12 +1689,17 @@ fn parse_domains(
                 .checked_mul(1000)
                 .context("Maximum domain offset exceeds schema")?,
             ),
+            clock_offset_validated_min_khz: (domain == NvidiaClockDomain::Nvd)
+                .then_some(VALIDATED_NVD_DOMAIN_OFFSET_MIN_KHZ),
+            clock_offset_validated_max_khz: (domain == NvidiaClockDomain::Nvd)
+                .then_some(VALIDATED_NVD_DOMAIN_OFFSET_MAX_KHZ),
             factory_clock_offset_khz: Some(load_i32(
                 domain_info,
                 domain_info_base + DOMAIN_INFO_FACTORY_OFFSET_KHZ,
             )?),
             clock_offset_khz: Some(load_i32(domain_control, domain_base + DOMAIN_FREQ_OFFSET)?),
             measured_clock_khz: None,
+            frequency_status: None,
             voltage_rail: Some(voltage_rail),
             voltage_offset_uv: Some(load_i32(
                 domain_control,
@@ -1298,16 +1711,18 @@ fn parse_domains(
                 .then_some(VALIDATED_MSVDD_OFFSET_MIN_UV),
             voltage_offset_validated_max_uv: (voltage_rail == 1)
                 .then_some(VALIDATED_MSVDD_OFFSET_MAX_UV),
-            point_offset_validated_min_khz: matches!(
-                domain,
-                NvidiaClockDomain::Xbar | NvidiaClockDomain::Sys
-            )
-            .then_some(VALIDATED_POINT_OFFSET_MIN_KHZ),
-            point_offset_validated_max_khz: matches!(
-                domain,
-                NvidiaClockDomain::Xbar | NvidiaClockDomain::Sys
-            )
-            .then_some(VALIDATED_POINT_OFFSET_MAX_KHZ),
+            point_offset_validated_min_khz: match domain {
+                NvidiaClockDomain::Xbar | NvidiaClockDomain::Sys => {
+                    Some(VALIDATED_POINT_OFFSET_MIN_KHZ)
+                }
+                NvidiaClockDomain::Gpc | NvidiaClockDomain::Nvd => None,
+            },
+            point_offset_validated_max_khz: match domain {
+                NvidiaClockDomain::Xbar | NvidiaClockDomain::Sys => {
+                    Some(VALIDATED_POINT_OFFSET_MAX_KHZ)
+                }
+                NvidiaClockDomain::Gpc | NvidiaClockDomain::Nvd => None,
+            },
             points,
         });
     }
@@ -1357,6 +1772,16 @@ fn load_u16(buffer: &[u8], offset: usize) -> anyhow::Result<u16> {
         .get(offset..offset + 2)
         .with_context(|| format!("Private Nvidia payload ended before offset 0x{offset:x}"))?;
     Ok(u16::from_le_bytes(bytes.try_into().unwrap()))
+}
+
+#[cfg(test)]
+fn load_u64(buffer: &[u8], offset: usize) -> anyhow::Result<u64> {
+    let bytes: [u8; 8] = buffer
+        .get(offset..offset + 8)
+        .with_context(|| format!("Private Nvidia payload ended before offset 0x{offset:x}"))?
+        .try_into()
+        .expect("slice length checked");
+    Ok(u64::from_le_bytes(bytes))
 }
 
 fn load_i16(buffer: &[u8], offset: usize) -> anyhow::Result<i16> {
@@ -1429,6 +1854,181 @@ mod tests {
             fixed_16_16_mhz_to_khz((487 << 16) | 0x8000).unwrap(),
             487_500
         );
+    }
+
+    #[test]
+    fn type9_relation_status_parser_keeps_runtime_tuple_and_output() {
+        let mut status = vec![0; CLK_VF_RELS_STATUS_SIZE];
+        let mask = (VF_REL_TYPE9_FIRST..=VF_REL_TYPE9_LAST)
+            .fold(0_u32, |value, index| value | (1 << index));
+        store_u32(&mut status, VF_REL_STATUS_MASK_OFFSET, mask).unwrap();
+        for relation_index in VF_REL_TYPE9_FIRST..=VF_REL_TYPE9_LAST {
+            let record = VF_REL_STATUS_ENTRY_BASE + relation_index * VF_REL_STATUS_ENTRY_STRIDE;
+            let relation_index = u16::try_from(relation_index).unwrap();
+            let values = [
+                VF_REL_TYPE9,
+                2_700 + relation_index,
+                5 + relation_index,
+                40 + relation_index,
+            ];
+            for (field, value) in values.into_iter().enumerate() {
+                status[record + field * 2..record + field * 2 + 2]
+                    .copy_from_slice(&value.to_le_bytes());
+            }
+        }
+
+        let parsed = parse_type9_vf_relation_status(&status).unwrap();
+        assert_eq!(parsed.len(), 5);
+        assert_eq!(parsed[0].relation_index, 13);
+        assert_eq!(parsed[0].relation_type, VF_REL_TYPE9);
+        assert_eq!(parsed[0].current_mhz, 2_713);
+        assert_eq!(parsed[0].output_ordinal_one_based_inferred, 18);
+        assert_eq!(parsed[0].current_tuple_index_inferred, 53);
+        assert_eq!(parsed[4].relation_index, 17);
+
+        let last_record = VF_REL_STATUS_ENTRY_BASE + VF_REL_TYPE9_LAST * VF_REL_STATUS_ENTRY_STRIDE;
+        status[last_record..last_record + 2].copy_from_slice(&7_u16.to_le_bytes());
+        assert!(parse_type9_vf_relation_status(&status).is_err());
+    }
+
+    #[test]
+    fn perf_limit_parser_keeps_ids_validity_and_frequency() {
+        let requested_ids = [0x41, 0x48, 0xea, 0xd0, 0xd1, 0xd2];
+        let mut status = vec![0; PERF_LIMITS_GET_STATUS_V2_SIZE];
+        store_u32(&mut status, 0, u32::try_from(requested_ids.len()).unwrap()).unwrap();
+        for (entry, limit_id) in requested_ids.into_iter().enumerate() {
+            let record = PERF_LIMIT_ENTRY_BASE + entry * PERF_LIMIT_ENTRY_STRIDE;
+            let entry = u32::try_from(entry).unwrap();
+            store_u32(&mut status, record, limit_id).unwrap();
+            status[record + PERF_LIMIT_ENTRY_VALID_OFFSET] = u8::from(entry != 1);
+            store_u32(
+                &mut status,
+                record + PERF_LIMIT_ENTRY_FREQ_KHZ_OFFSET,
+                2_700_000 + entry * 15_000,
+            )
+            .unwrap();
+        }
+
+        let parsed = parse_perf_limit_status(&status, &requested_ids).unwrap();
+        assert_eq!(parsed[0].limit_id, 0x41);
+        assert!(parsed[0].valid);
+        assert_eq!(parsed[0].frequency_khz, 2_700_000);
+        assert_eq!(parsed[1].limit_id, 0x48);
+        assert!(!parsed[1].valid);
+        assert_eq!(parsed[2].limit_id, 0xea);
+        assert_eq!(parsed[2].frequency_khz, 2_730_000);
+        assert_eq!(parsed[3].limit_id, 0xd0);
+        assert_eq!(parsed[5].limit_id, 0xd2);
+        assert_eq!(parsed[5].frequency_khz, 2_775_000);
+
+        store_u32(&mut status, PERF_LIMIT_ENTRY_BASE, 0xff).unwrap();
+        assert!(parse_perf_limit_status(&status, &requested_ids).is_err());
+    }
+
+    #[test]
+    fn voltage_pmumon_latest_parser_keeps_queue_identity_timestamp_and_words() {
+        let mut params = vec![0; VOLT_PMUMON_GET_SAMPLES_SIZE];
+        store_u32(&mut params, 4, 0x1020_3040).unwrap();
+        store_u32(&mut params, 8, 17).unwrap();
+        store_u32(&mut params, PMUMON_NUM_SAMPLES_OFFSET, 1).unwrap();
+        store_u32(&mut params, PMUMON_RESET_COUNT_OFFSET, 3).unwrap();
+        params[PMUMON_SAMPLE_BASE..PMUMON_SAMPLE_BASE + 8]
+            .copy_from_slice(&1_786_946_355_114_533_376_u64.to_le_bytes());
+        let expected_words = [820_000, 1_200_000, 875_000, 1_000_000, u32::MAX, u32::MAX];
+        for (index, value) in expected_words.into_iter().enumerate() {
+            store_u32(&mut params, PMUMON_SAMPLE_BASE + 8 + index * 4, value).unwrap();
+        }
+        assert_eq!(
+            parse_latest_volt_pmumon_sample(&params).unwrap(),
+            VoltPmuMonRuntimeSample {
+                sequence_id: 0x1020_3040,
+                head_index: 17,
+                reset_count: 3,
+                timestamp_ns: 1_786_946_355_114_533_376,
+                uv_words: expected_words,
+            }
+        );
+        store_u32(&mut params, PMUMON_NUM_SAMPLES_OFFSET, 0).unwrap();
+        assert!(parse_latest_volt_pmumon_sample(&params).is_err());
+    }
+
+    #[test]
+    fn clock_pmumon_latest_parser_keeps_programmed_and_active_clocks() {
+        let mut params = vec![0; CLK_PMUMON_DOMAINS_GET_SAMPLES_SIZE];
+        store_u32(&mut params, 4, 0x5060_7080).unwrap();
+        store_u32(&mut params, 8, 23).unwrap();
+        store_u32(&mut params, PMUMON_NUM_SAMPLES_OFFSET, 1).unwrap();
+        store_u32(&mut params, PMUMON_RESET_COUNT_OFFSET, 4).unwrap();
+        params[PMUMON_SAMPLE_BASE..PMUMON_SAMPLE_BASE + 8]
+            .copy_from_slice(&1_786_949_984_460_049_824_u64.to_le_bytes());
+        for (offset, value) in [555_000, 15_001_000, 1_500_000, 3_262_000]
+            .into_iter()
+            .enumerate()
+        {
+            store_u32(&mut params, PMUMON_SAMPLE_BASE + 8 + offset * 4, value).unwrap();
+        }
+        assert_eq!(
+            parse_latest_clock_pmumon_sample(&params).unwrap(),
+            ClockPmuMonRuntimeSample {
+                sequence_id: 0x5060_7080,
+                head_index: 23,
+                reset_count: 4,
+                timestamp_ns: 1_786_949_984_460_049_824,
+                programmed_gpc_khz: 555_000,
+                programmed_dram_khz: 15_001_000,
+                programmed_nvd_khz: 1_500_000,
+                active_gpc_khz: 3_262_000,
+            }
+        );
+        store_u32(&mut params, PMUMON_NUM_SAMPLES_OFFSET, 0).unwrap();
+        assert!(parse_latest_clock_pmumon_sample(&params).is_err());
+    }
+
+    #[test]
+    fn frequency_domain_group_parser_keeps_actual_target_source_and_flags() {
+        let mut params = vec![0; CLK_FREQ_DOMAIN_GRP_GET_STATUS_SIZE];
+        store_u32(
+            &mut params,
+            4,
+            u32::try_from(FREQ_DOMAIN_GRP_API_DOMAINS.len()).unwrap(),
+        )
+        .unwrap();
+        for (index, api_domain) in FREQ_DOMAIN_GRP_API_DOMAINS.iter().copied().enumerate() {
+            let record = FREQ_DOMAIN_GRP_RECORD_BASE + index * FREQ_DOMAIN_GRP_RECORD_STRIDE;
+            let index = u32::try_from(index).unwrap();
+            for (offset, value) in [
+                0x100 + index,
+                api_domain,
+                500_000 + index * 100_000,
+                450_000 + index * 100_000,
+                7 + index,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                store_u32(&mut params, record + offset * 4, value).unwrap();
+            }
+        }
+        let parsed = parse_frequency_domain_group_status(&params).unwrap();
+        assert_eq!(parsed[0].api_domain, 0x0000_0001);
+        assert_eq!(parsed[0].actual_khz, 500_000);
+        assert_eq!(parsed[1].target_khz, 550_000);
+        assert_eq!(parsed[2].clock_source, 9);
+        assert_eq!(parsed[3].api_domain, 0x0010_0000);
+        assert_eq!(parsed[3].flags, 0x103);
+        assert_eq!(
+            frequency_status_domain(parsed[0].api_domain),
+            Some(NvidiaClockDomain::Gpc)
+        );
+        assert_eq!(
+            frequency_status_domain(parsed[3].api_domain),
+            Some(NvidiaClockDomain::Nvd)
+        );
+        assert_eq!(frequency_status_domain(0x8000_0000), None);
+
+        let second = FREQ_DOMAIN_GRP_RECORD_BASE + FREQ_DOMAIN_GRP_RECORD_STRIDE;
+        store_u32(&mut params, second + 4, 0xdead_beef).unwrap();
+        assert!(parse_frequency_domain_group_status(&params).is_err());
     }
 
     #[test]
@@ -1559,9 +2159,14 @@ mod tests {
             domain,
             clock_offset_min_khz: Some(-1_000_000),
             clock_offset_max_khz: Some(1_000_000),
+            clock_offset_validated_min_khz: (domain == NvidiaClockDomain::Nvd)
+                .then_some(VALIDATED_NVD_DOMAIN_OFFSET_MIN_KHZ),
+            clock_offset_validated_max_khz: (domain == NvidiaClockDomain::Nvd)
+                .then_some(VALIDATED_NVD_DOMAIN_OFFSET_MAX_KHZ),
             factory_clock_offset_khz: None,
             clock_offset_khz: Some(0),
             measured_clock_khz: None,
+            frequency_status: None,
             voltage_rail: Some(1),
             voltage_offset_uv: Some(0),
             voltage_offset_min_uv: None,
@@ -1630,9 +2235,6 @@ mod tests {
             .entry(NvidiaClockDomain::Sys)
             .or_default()
             .frequency_offset_khz = Some(-15_000);
-        let nvd = config.domains.entry(NvidiaClockDomain::Nvd).or_default();
-        nvd.frequency_offset_khz = Some(999_000);
-        nvd.point_offsets_khz.insert(17, 30_000);
         config.gpc_to_xbar_ratio_u16_16 = Some(0x0001_0000);
 
         let desired = compile_domain_control(&before, &runtime, &config).unwrap();
@@ -1668,6 +2270,45 @@ mod tests {
                 assert_eq!(desired[index], before[index], "changed byte 0x{index:x}");
             }
         }
+    }
+
+    #[test]
+    fn nvd_domain_frequency_plan_requires_opt_in_and_small_validated_envelope() {
+        let (before, runtime) = domain_frequency_fixture();
+        let mut config = BlackwellControlConfiguration::default();
+        let nvd = config.domains.entry(NvidiaClockDomain::Nvd).or_default();
+        nvd.frequency_offset_khz = Some(VALIDATED_NVD_DOMAIN_OFFSET_MAX_KHZ);
+        assert!(
+            compile_domain_control(&before, &runtime, &config)
+                .unwrap_err()
+                .to_string()
+                .contains("explicit experimental opt-in")
+        );
+
+        config
+            .domains
+            .get_mut(&NvidiaClockDomain::Nvd)
+            .unwrap()
+            .experimental = true;
+        let desired = compile_domain_control(&before, &runtime, &config).unwrap();
+        let nvd_base = DOMAIN_HEADER_SIZE + 4 * DOMAIN_STRIDE;
+        assert_eq!(desired[nvd_base + DOMAIN_FREQ_MODE], 0);
+        assert_eq!(
+            load_i32(&desired, nvd_base + DOMAIN_FREQ_OFFSET).unwrap(),
+            VALIDATED_NVD_DOMAIN_OFFSET_MAX_KHZ
+        );
+
+        config
+            .domains
+            .get_mut(&NvidiaClockDomain::Nvd)
+            .unwrap()
+            .frequency_offset_khz = Some(VALIDATED_NVD_DOMAIN_OFFSET_MAX_KHZ + 1);
+        assert!(
+            compile_domain_control(&before, &runtime, &config)
+                .unwrap_err()
+                .to_string()
+                .contains("experimental envelope")
+        );
     }
 
     #[test]
@@ -1709,7 +2350,7 @@ mod tests {
     }
 
     #[test]
-    fn composite_msvdd_plan_rejects_partial_mixed_and_outside_requests() {
+    fn msvdd_plan_rejects_partial_and_outside_but_accepts_independent_requests() {
         let (before, runtime) = domain_frequency_fixture();
         let mut partial = BlackwellControlConfiguration::default();
         partial
@@ -1721,7 +2362,7 @@ mod tests {
             compile_domain_control(&before, &runtime, &partial)
                 .unwrap_err()
                 .to_string()
-                .contains("requires XBAR, SYS and NVD")
+                .contains("requires complete XBAR, SYS and NVD")
         );
 
         let mut mixed = BlackwellControlConfiguration::default();
@@ -1731,12 +2372,16 @@ mod tests {
             .get_mut(&NvidiaClockDomain::Nvd)
             .unwrap()
             .msvdd_offset_uv = Some(0);
-        assert!(
-            compile_domain_control(&before, &runtime, &mixed)
-                .unwrap_err()
-                .to_string()
-                .contains("one common")
+        let desired = compile_domain_control(&before, &runtime, &mixed).unwrap();
+        assert_eq!(
+            load_i32(&desired, 0x90).unwrap(),
+            VALIDATED_MSVDD_OFFSET_MAX_UV
         );
+        assert_eq!(
+            load_i32(&desired, 0x110).unwrap(),
+            VALIDATED_MSVDD_OFFSET_MAX_UV
+        );
+        assert_eq!(load_i32(&desired, 0x150).unwrap(), 0);
 
         let mut outside = BlackwellControlConfiguration::default();
         outside.set_composite_msvdd_offset(VALIDATED_MSVDD_OFFSET_MAX_UV + 1);
@@ -1956,6 +2601,23 @@ mod tests {
         let info = read(&driver, contract).unwrap();
         assert_ne!(info.contract.state, NvidiaPrivateApiState::Unsupported);
         assert_eq!(info.domains.len(), 4);
+        assert_eq!(info.frequency_domain_status_error, None);
+        for (domain_id, api_domain) in [
+            (NvidiaClockDomain::Gpc, 1),
+            (NvidiaClockDomain::Xbar, 2),
+            (NvidiaClockDomain::Sys, 4),
+            (NvidiaClockDomain::Nvd, 0x0010_0000),
+        ] {
+            let domain = info
+                .domains
+                .iter()
+                .find(|candidate| candidate.domain == domain_id)
+                .unwrap();
+            let status = domain.frequency_status.as_ref().unwrap();
+            assert_eq!(status.api_domain, api_domain);
+            assert_ne!(status.target_khz, 0);
+            assert_ne!(status.actual_khz, 0);
+        }
         let propagation = info.gpc_to_xbar_propagation.as_ref().unwrap();
         eprintln!(
             "propagation: topology_index={} topology_id={} override={:?} relation={} type={} ratio_raw=0x{:08x} ratio={:.9}",
@@ -1971,7 +2633,7 @@ mod tests {
             let first = domain.points.first().unwrap();
             let last = domain.points.last().unwrap();
             eprintln!(
-                "{:?}: points={} flat={}..{} effective={}MHz@{}mV..{}MHz@{}mV domain_offset={}kHz measured={}kHz rail{}={}uV",
+                "{:?}: points={} flat={}..{} status_curve={}MHz@{}mV..{}MHz@{}mV domain_offset={}kHz measured={}kHz rm_target_freq={}kHz rm_actual_freq={}kHz rail{}={}uV",
                 domain.domain,
                 domain.points.len(),
                 first.flat_index,
@@ -1982,6 +2644,8 @@ mod tests {
                 last.effective_voltage_uv / 1000,
                 domain.clock_offset_khz.unwrap_or_default(),
                 domain.measured_clock_khz.unwrap_or_default(),
+                domain.frequency_status.as_ref().unwrap().target_khz,
+                domain.frequency_status.as_ref().unwrap().actual_khz,
                 domain.voltage_rail.unwrap_or_default(),
                 domain.voltage_offset_uv.unwrap_or_default(),
             );
@@ -1989,8 +2653,65 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a locally validated Blackwell GPU and performs private read-only RM controls"]
+    fn live_type9_vf_relation_status_smoke() -> anyhow::Result<()> {
+        let nvml = Nvml::init()?;
+        let device = nvml.device_by_index(0)?;
+        let driver = DriverHandle::open(device.minor_number()?)?;
+        let relations = read_type9_vf_relation_status(&driver)?;
+        for relation in relations {
+            eprintln!(
+                "relation={} type={} current_mhz={} output={} tuple={}",
+                relation.relation_index,
+                relation.relation_type,
+                relation.current_mhz,
+                relation.output_ordinal_one_based_inferred,
+                relation.current_tuple_index_inferred,
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a locally validated Blackwell GPU and performs synchronized private read-only RM controls"]
+    fn live_combined_private_status_sampler_smoke() -> anyhow::Result<()> {
+        let nvml = Nvml::init()?;
+        let device = nvml.device_by_index(0)?;
+        let driver = DriverHandle::open(device.minor_number()?)?;
+        let pci = device.pci_info()?;
+        let bus = pci
+            .bus_id
+            .split(':')
+            .nth(1)
+            .context("NVML PCI bus ID has no bus component")?;
+        let nvapi = NvApi::new()?;
+        let nvapi_handle = nvapi
+            .find_matching_gpu(u32::from_str_radix(bus, 16)?)?
+            .context("NvAPI has no GPU matching the NVML bus")?;
+        let duration_ms = std::env::var("LACT_BLACKWELL_READ_SAMPLE_MS")
+            .ok()
+            .map(|value| value.parse::<u64>())
+            .transpose()
+            .context("invalid LACT_BLACKWELL_READ_SAMPLE_MS")?
+            .unwrap_or(300);
+        let mut output = String::new();
+        sample_combined_live_phase(&driver, &nvapi, nvapi_handle, "R", duration_ms, &mut output)?;
+        let lines = output.lines().collect::<Vec<_>>();
+        ensure!(
+            lines.len() >= 3,
+            "synchronized sampler returned fewer than three rows"
+        );
+        ensure!(
+            lines.iter().all(|line| line.split(',').count() == 79),
+            "synchronized sampler row has unexpected column count"
+        );
+        eprintln!("{output}");
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires explicit LACT_ALLOW_BLACKWELL_SET_TEST=1 and performs restored private SETs"]
-    fn live_xbar_sys_domain_frequency_transactions() -> anyhow::Result<()> {
+    fn live_xbar_sys_nvd_domain_frequency_transactions() -> anyhow::Result<()> {
         if std::env::var("LACT_ALLOW_BLACKWELL_SET_TEST").as_deref() != Ok("1") {
             eprintln!("skipped: set LACT_ALLOW_BLACKWELL_SET_TEST=1 to authorize private SETs");
             return Ok(());
@@ -2031,7 +2752,11 @@ mod tests {
             &original_control,
         )?;
 
-        for domain in [NvidiaClockDomain::Xbar, NvidiaClockDomain::Sys] {
+        for domain in [
+            NvidiaClockDomain::Xbar,
+            NvidiaClockDomain::Sys,
+            NvidiaClockDomain::Nvd,
+        ] {
             live_domain_frequency_transaction(
                 &driver,
                 &nvapi,
@@ -2124,6 +2849,87 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires explicit LACT_ALLOW_BLACKWELL_SINGLE_DOMAIN_MSVDD_ABA_TEST=1 and performs three restored private voltage SETs"]
+    fn live_single_domain_msvdd_aba_transactions() -> anyhow::Result<()> {
+        if std::env::var("LACT_ALLOW_BLACKWELL_SINGLE_DOMAIN_MSVDD_ABA_TEST").as_deref() != Ok("1")
+        {
+            eprintln!(
+                "skipped: set LACT_ALLOW_BLACKWELL_SINGLE_DOMAIN_MSVDD_ABA_TEST=1 to authorize the three single-domain +5 mV A-B-A SETs"
+            );
+            return Ok(());
+        }
+
+        let nvml = Nvml::init()?;
+        let device = nvml.device_by_index(0)?;
+        let driver = DriverHandle::open(device.minor_number()?)?;
+        let pci = device.pci_info()?;
+        let contract = inspect_contract(
+            nvml.sys_driver_version().ok(),
+            device.vbios_version().ok(),
+            &pci.bus_id,
+        );
+        ensure!(
+            contract.state == NvidiaPrivateApiState::Verified,
+            "live single-domain MSVDD write contract is not verified: {:?}: {}",
+            contract.state,
+            contract.reason.as_deref().unwrap_or("no reason")
+        );
+        let bus = pci
+            .bus_id
+            .split(':')
+            .nth(1)
+            .context("NVML PCI bus ID has no bus component")?;
+        let nvapi = NvApi::new()?;
+        let nvapi_handle = nvapi
+            .find_matching_gpu(u32::from_str_radix(bus, 16)?)?
+            .context("NvAPI has no GPU matching the NVML bus")?;
+        let receipt_dir = PathBuf::from(
+            std::env::var("LACT_BLACKWELL_TEST_RECEIPT_DIR")
+                .context("LACT_BLACKWELL_TEST_RECEIPT_DIR is required for live SET tests")?,
+        );
+        ensure!(receipt_dir.is_dir(), "receipt directory does not exist");
+        let sample_ms = std::env::var("LACT_BLACKWELL_SINGLE_DOMAIN_MSVDD_SAMPLE_MS")
+            .ok()
+            .map(|value| value.parse::<u64>())
+            .transpose()
+            .context("invalid LACT_BLACKWELL_SINGLE_DOMAIN_MSVDD_SAMPLE_MS")?
+            .unwrap_or(1_200);
+        ensure!(
+            sample_ms > 0,
+            "single-domain A-B-A sampling duration must be nonzero"
+        );
+
+        let original_control = get_domain_control(&driver)?;
+        std::fs::write(
+            receipt_dir.join("single-domain-msvdd-original-control.bin"),
+            &original_control,
+        )?;
+        for domain in [
+            NvidiaClockDomain::Xbar,
+            NvidiaClockDomain::Sys,
+            NvidiaClockDomain::Nvd,
+        ] {
+            live_single_domain_msvdd_aba_transaction(
+                &driver,
+                &nvapi,
+                nvapi_handle,
+                contract.clone(),
+                domain,
+                5_000,
+                sample_ms,
+                &receipt_dir,
+            )?;
+        }
+        let final_control = get_domain_control(&driver)?;
+        std::fs::write(
+            receipt_dir.join("single-domain-msvdd-final-control.bin"),
+            &final_control,
+        )?;
+        ensure_control_equal(&original_control, &final_control)?;
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires explicit LACT_ALLOW_BLACKWELL_VF_POINT_SET_TEST=1 and performs restored private V/F point SETs"]
     fn live_xbar_sys_vf_point_transactions() -> anyhow::Result<()> {
         if std::env::var("LACT_ALLOW_BLACKWELL_VF_POINT_SET_TEST").as_deref() != Ok("1") {
@@ -2193,7 +2999,22 @@ mod tests {
             "point probe request is outside {probe_min}..{probe_max} kHz"
         );
 
-        for domain in [NvidiaClockDomain::Xbar, NvidiaClockDomain::Sys] {
+        let domains = std::env::var("LACT_BLACKWELL_VF_POINT_DOMAINS")
+            .unwrap_or_else(|_| "xbar,sys".to_owned())
+            .split(',')
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| match value {
+                "xbar" => Ok(NvidiaClockDomain::Xbar),
+                "sys" => Ok(NvidiaClockDomain::Sys),
+                "nvd" => Err(anyhow!(
+                    "NVD point control is disabled: both +/-15 MHz SET probes were discarded by fresh CONTROL/STATUS readback"
+                )),
+                _ => Err(anyhow!("unknown V/F point test domain {value}")),
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        ensure!(!domains.is_empty(), "V/F point test domain list is empty");
+        for domain in domains {
             for &requested in &requested_offsets {
                 live_vf_point_transaction(
                     &driver,
@@ -2366,7 +3187,7 @@ mod tests {
         (sum / 25).try_into().context("clock average exceeds u32")
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn live_vf_point_transaction(
         driver: &DriverHandle,
         contract: NvidiaPrivateApiContract,
@@ -2403,6 +3224,9 @@ mod tests {
             .or_default()
             .point_offsets_khz
             .insert(point_index, requested);
+        if domain == NvidiaClockDomain::Nvd {
+            config.domains.get_mut(&domain).unwrap().experimental = true;
+        }
 
         let restore_point = match apply_domain_control(driver, contract.clone(), &config)? {
             DomainControlApply::Applied(restore_point) => restore_point,
@@ -2645,8 +3469,7 @@ mod tests {
             .transpose()
             .context("invalid LACT_BLACKWELL_COMBINED_SAMPLE_MS")?
             .unwrap_or_default();
-        let mut telemetry =
-            String::from("phase,elapsed_ms,gpc_khz,xbar_khz,sys_khz,nvd_khz,msvdd_target_uv\n");
+        let mut telemetry = combined_telemetry_header()?;
         if sample_ms != 0 {
             sample_combined_live_phase(
                 &driver,
@@ -2907,20 +3730,321 @@ mod tests {
             let elapsed_ms = start.elapsed().as_millis();
             let rails =
                 unsafe { nvapi.blackwell_voltage_rails_get_status_610_57_04(nvapi_handle)? };
-            writeln!(
+            let voltage_pmumon = read_latest_volt_pmumon_sample(driver)?;
+            let clock_pmumon = read_latest_clock_pmumon_sample(driver)?;
+            let frequency_domains = read_frequency_domain_group_status(driver)?;
+            let host_unix_ns = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .context("System clock is before Unix epoch")?
+                .as_nanos();
+            let relations = read_type9_vf_relation_status(driver)?;
+            let perf_limits = read_perf_limit_status(driver, &KNOWN_PERF_LIMIT_IDS)?;
+            let perf_cf_minima = read_perf_limit_status(driver, &PERF_CF_MIN_LIMIT_IDS)?;
+            write!(
                 output,
-                "{phase},{elapsed_ms},{},{},{},{},{}",
+                "{phase},{elapsed_ms},{},{},{},{},{},{host_unix_ns},{},{},{},{}",
                 measure_clock(driver, NvidiaClockDomain::Gpc)?,
                 measure_clock(driver, NvidiaClockDomain::Xbar)?,
                 measure_clock(driver, NvidiaClockDomain::Sys)?,
                 measure_clock(driver, NvidiaClockDomain::Nvd)?,
                 msvdd_target(&rails)?,
+                voltage_pmumon.timestamp_ns,
+                voltage_pmumon.sequence_id,
+                voltage_pmumon.head_index,
+                voltage_pmumon.reset_count,
             )?;
+            for value in voltage_pmumon.uv_words {
+                write!(output, ",{value}")?;
+            }
+            for relation in relations {
+                write!(
+                    output,
+                    ",{},{},{}",
+                    relation.current_mhz,
+                    relation.current_tuple_index_inferred,
+                    relation.output_ordinal_one_based_inferred,
+                )?;
+            }
+            for limit in perf_limits {
+                write!(output, ",{},{}", u8::from(limit.valid), limit.frequency_khz)?;
+            }
+            for limit in perf_cf_minima {
+                write!(output, ",{},{}", u8::from(limit.valid), limit.frequency_khz)?;
+            }
+            write!(
+                output,
+                ",{},{},{},{},{},{},{},{}",
+                clock_pmumon.timestamp_ns,
+                clock_pmumon.sequence_id,
+                clock_pmumon.head_index,
+                clock_pmumon.reset_count,
+                clock_pmumon.programmed_gpc_khz,
+                clock_pmumon.programmed_dram_khz,
+                clock_pmumon.programmed_nvd_khz,
+                clock_pmumon.active_gpc_khz,
+            )?;
+            for domain in frequency_domains {
+                write!(
+                    output,
+                    ",{},{},{},{}",
+                    domain.flags, domain.actual_khz, domain.target_khz, domain.clock_source,
+                )?;
+            }
+            output.push('\n');
             if elapsed_ms >= u128::from(duration_ms) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
+        Ok(())
+    }
+
+    fn combined_telemetry_header() -> anyhow::Result<String> {
+        let mut telemetry = String::from(
+            "phase,elapsed_ms,gpc_khz,xbar_khz,sys_khz,nvd_khz,msvdd_target_uv,host_unix_ns,volt_pmumon_timestamp_ns,volt_pmumon_sequence_id,volt_pmumon_head_index,volt_pmumon_reset_count",
+        );
+        for word in 0..VOLT_PMUMON_UV_WORDS {
+            write!(telemetry, ",volt_pmumon_uv_word{word}")?;
+        }
+        for relation_index in VF_REL_TYPE9_FIRST..=VF_REL_TYPE9_LAST {
+            write!(
+                telemetry,
+                ",vf_rel{relation_index}_mhz,vf_rel{relation_index}_tuple_index_inferred,vf_rel{relation_index}_output_ordinal_inferred"
+            )?;
+        }
+        for limit_id in KNOWN_PERF_LIMIT_IDS
+            .into_iter()
+            .chain(PERF_CF_MIN_LIMIT_IDS)
+        {
+            write!(
+                telemetry,
+                ",perf_limit_{limit_id:02x}_valid,perf_limit_{limit_id:02x}_khz"
+            )?;
+        }
+        telemetry.push_str(
+            ",clk_pmumon_timestamp_ns,clk_pmumon_sequence_id,clk_pmumon_head_index,clk_pmumon_reset_count,clk_pmumon_programmed_gpc_khz,clk_pmumon_programmed_dram_khz,clk_pmumon_programmed_nvd_khz,clk_pmumon_active_gpc_khz",
+        );
+        for domain_name in ["gpc", "xbar", "sys", "nvd"] {
+            write!(
+                telemetry,
+                ",freq_domain_{domain_name}_flags,freq_domain_{domain_name}_actual_khz,freq_domain_{domain_name}_target_khz,freq_domain_{domain_name}_clock_source"
+            )?;
+        }
+        telemetry.push('\n');
+        Ok(telemetry)
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn live_single_domain_msvdd_aba_transaction(
+        driver: &DriverHandle,
+        nvapi: &NvApi,
+        nvapi_handle: NvPhysicalGpuHandle,
+        contract: NvidiaPrivateApiContract,
+        domain: NvidiaClockDomain,
+        delta_uv: i32,
+        sample_ms: u64,
+        receipt_dir: &Path,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            matches!(
+                domain,
+                NvidiaClockDomain::Xbar | NvidiaClockDomain::Sys | NvidiaClockDomain::Nvd
+            ),
+            "single-domain MSVDD transaction requires XBAR, SYS or NVD"
+        );
+        ensure!(
+            delta_uv == 5_000,
+            "this test is scoped to an exact +5 mV perturbation"
+        );
+
+        let baseline = read(driver, contract.clone())?;
+        ensure!(
+            baseline.contract.state == NvidiaPrivateApiState::Verified,
+            "private contract changed before {domain:?} transaction"
+        );
+        let baseline_rails =
+            unsafe { nvapi.blackwell_voltage_rails_get_status_610_57_04(nvapi_handle)? };
+        let before = get_domain_control(driver)?;
+        let (_, domain_index, rail) =
+            domain_layout(domain).with_context(|| format!("no private layout for {domain:?}"))?;
+        ensure!(rail == 1, "{domain:?} is not mapped to MSVDD rail 1");
+        let field = DOMAIN_HEADER_SIZE
+            + domain_index * DOMAIN_STRIDE
+            + DOMAIN_RAIL_OFFSET_BASE
+            + usize::from(rail) * 4;
+        let current = load_i32(&before, field)?;
+        let requested = current
+            .checked_add(delta_uv)
+            .with_context(|| format!("{domain:?} voltage request overflow"))?;
+        ensure!(
+            (VALIDATED_MSVDD_OFFSET_MIN_UV..=VALIDATED_MSVDD_OFFSET_MAX_UV).contains(&requested),
+            "requested {domain:?} MSVDD offset {requested} uV is outside the validated envelope"
+        );
+        let mut desired = before.clone();
+        store_i32(&mut desired, field, requested)?;
+        ensure!(
+            desired != before,
+            "{domain:?} +5 mV request had no byte change"
+        );
+        ensure!(
+            before
+                .iter()
+                .zip(&desired)
+                .enumerate()
+                .all(|(index, (before, after))| before == after
+                    || (field..field + 4).contains(&index)),
+            "{domain:?} test plan changed bytes outside its rail-1 offset field"
+        );
+
+        let domain_file = match domain {
+            NvidiaClockDomain::Xbar => "xbar",
+            NvidiaClockDomain::Sys => "sys",
+            NvidiaClockDomain::Nvd => "nvd",
+            NvidiaClockDomain::Gpc => unreachable!(),
+        };
+        std::fs::write(
+            receipt_dir.join(format!("single-{domain_file}-before-control.bin")),
+            &before,
+        )?;
+        let mut telemetry = combined_telemetry_header()?;
+        sample_combined_live_phase(driver, nvapi, nvapi_handle, "A1", sample_ms, &mut telemetry)?;
+
+        let mut config = BlackwellControlConfiguration {
+            contract_binding: BlackwellContractBinding::from_runtime(&baseline.contract)
+                .context("could not bind verified runtime")?,
+            ..Default::default()
+        };
+        for candidate in [
+            NvidiaClockDomain::Xbar,
+            NvidiaClockDomain::Sys,
+            NvidiaClockDomain::Nvd,
+        ] {
+            let live = baseline
+                .domains
+                .iter()
+                .find(|item| item.domain == candidate)
+                .with_context(|| format!("baseline has no {candidate:?} domain"))?;
+            config.domains.entry(candidate).or_default().msvdd_offset_uv = if candidate == domain {
+                Some(requested)
+            } else {
+                live.voltage_offset_uv
+            };
+        }
+        let restore_point = match apply_domain_control(driver, contract.clone(), &config)? {
+            DomainControlApply::Applied(restore_point) => restore_point,
+            DomainControlApply::Unchanged => {
+                return Err(anyhow!(
+                    "single-domain {domain:?} MSVDD transaction unexpectedly had no change"
+                ));
+            }
+            DomainControlApply::Skipped(reason) => {
+                return Err(anyhow!(
+                    "single-domain {domain:?} MSVDD transaction was skipped: {reason}"
+                ));
+            }
+        };
+        ensure!(
+            restore_point.domain_control.as_deref() == Some(before.as_slice())
+                && restore_point.vf_control.is_none()
+                && restore_point.propagation_control.is_none(),
+            "single-domain MSVDD production plan did not preserve exactly one domain-control preimage"
+        );
+        ensure_control_equal(&desired, &get_domain_control(driver)?)?;
+
+        let verification =
+            (|| -> anyhow::Result<(NvidiaMultiDomainVfInfo, Vec<NvidiaVoltageRailStatus>)> {
+                std::fs::write(
+                    receipt_dir.join(format!("single-{domain_file}-applied-control.bin")),
+                    get_domain_control(driver)?,
+                )?;
+                let applied = read(driver, contract.clone())?;
+                let applied_rails =
+                    unsafe { nvapi.blackwell_voltage_rails_get_status_610_57_04(nvapi_handle)? };
+                for candidate in [
+                    NvidiaClockDomain::Gpc,
+                    NvidiaClockDomain::Xbar,
+                    NvidiaClockDomain::Sys,
+                    NvidiaClockDomain::Nvd,
+                ] {
+                    let baseline_domain = baseline
+                        .domains
+                        .iter()
+                        .find(|item| item.domain == candidate)
+                        .with_context(|| format!("baseline has no {candidate:?} domain"))?;
+                    let applied_domain = applied
+                        .domains
+                        .iter()
+                        .find(|item| item.domain == candidate)
+                        .with_context(|| format!("applied readback has no {candidate:?} domain"))?;
+                    if candidate == domain {
+                        ensure!(
+                            applied_domain.voltage_offset_uv == Some(requested),
+                            "{domain:?} MSVDD control did not adopt {requested} uV"
+                        );
+                        ensure_voltage_only_domain_shift(
+                            baseline_domain,
+                            applied_domain,
+                            delta_uv,
+                        )?;
+                    } else {
+                        ensure_restored_domain_controls_equal(baseline_domain, applied_domain)
+                            .with_context(|| format!("non-target {candidate:?} control changed"))?;
+                    }
+                }
+                sample_combined_live_phase(
+                    driver,
+                    nvapi,
+                    nvapi_handle,
+                    "B",
+                    sample_ms,
+                    &mut telemetry,
+                )?;
+                Ok((applied, applied_rails))
+            })();
+
+        let restoration = restore_domain_control(driver, contract.clone(), &restore_point)
+            .and_then(|()| {
+                let restored_control = get_domain_control(driver)?;
+                ensure_control_equal(&before, &restored_control)?;
+                let restored = read(driver, contract)?;
+                for baseline_domain in &baseline.domains {
+                    let restored_domain = restored
+                        .domains
+                        .iter()
+                        .find(|item| item.domain == baseline_domain.domain)
+                        .context("restored readback lost a domain")?;
+                    ensure_restored_domain_controls_equal(baseline_domain, restored_domain)?;
+                }
+                let restored_rails =
+                    unsafe { nvapi.blackwell_voltage_rails_get_status_610_57_04(nvapi_handle)? };
+                Ok((restored, restored_rails))
+            });
+        let (restored, restored_rails) =
+            restoration.with_context(|| format!("{domain:?} +5 mV restore did not verify"))?;
+        sample_combined_live_phase(driver, nvapi, nvapi_handle, "A2", sample_ms, &mut telemetry)?;
+        std::fs::write(
+            receipt_dir.join(format!("single-{domain_file}-telemetry.csv")),
+            &telemetry,
+        )?;
+        std::fs::write(
+            receipt_dir.join(format!("single-{domain_file}-restored-control.bin")),
+            get_domain_control(driver)?,
+        )?;
+
+        let (applied, applied_rails) = verification?;
+        std::fs::write(
+            receipt_dir.join(format!("single-{domain_file}-readback.txt")),
+            format!(
+                "domain={domain:?}\nfield_offset=0x{field:x}\nbaseline_offset_uv={current}\nrequested_offset_uv={requested}\nbaseline_domains={:#?}\napplied_domains={:#?}\nrestored_domains={:#?}\nbaseline_rails={baseline_rails:#?}\napplied_rails={applied_rails:#?}\nrestored_rails={restored_rails:#?}\n",
+                baseline.domains, applied.domains, restored.domains,
+            ),
+        )?;
+        eprintln!(
+            "single {domain:?} +5 mV: MSVDD target {} -> {} -> {} uV",
+            msvdd_target(&baseline_rails)?,
+            msvdd_target(&applied_rails)?,
+            msvdd_target(&restored_rails)?,
+        );
         Ok(())
     }
 
@@ -3200,6 +4324,9 @@ mod tests {
             .entry(domain)
             .or_default()
             .frequency_offset_khz = Some(requested);
+        if domain == NvidiaClockDomain::Nvd {
+            config.domains.get_mut(&domain).unwrap().experimental = true;
+        }
 
         let restore_point = match apply_domain_control(driver, contract.clone(), &config)? {
             DomainControlApply::Applied(restore_point) => restore_point,
